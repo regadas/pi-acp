@@ -76,7 +76,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm install --global @earendil-works/pi-coding-agent@1.7.0
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Check out the pinned acp-tck revision
         uses: actions/checkout@v7
         with:
