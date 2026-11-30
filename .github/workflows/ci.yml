@@ -16,7 +16,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run validate
-      - run: npm install --global @earendil-works/pi-coding-agent@1.4.0
+      - run: npm install --global @earendil-works/pi-coding-agent@1.7.0
       - run: npm run smoke
       - run: npm run eval:acp
 
@@ -38,7 +38,7 @@ jobs:
       # built adapter, so a fresh checkout needs the build first.
       - run: npm run build
       - run: npm test
-      - run: npm install --global @earendil-works/pi-coding-agent@1.4.0
+      - run: npm install --global @earendil-works/pi-coding-agent@1.7.0
       - run: npm run smoke
       - run: PI_ACP_EVAL_REQUIRE_DIRECT=1 npm run eval:acp
 
@@ -75,7 +75,7 @@ jobs:
           node-version: '24.x'
           cache: npm
       - run: npm ci
-      - run: npm install --global @earendil-works/pi-coding-agent@1.4.0
+      - run: npm install --global @earendil-works/pi-coding-agent@1.7.0
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
       - name: Check out the pinned acp-tck revision
         uses: actions/checkout@v7

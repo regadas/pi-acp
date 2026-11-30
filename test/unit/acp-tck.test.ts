@@ -21,7 +21,7 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const runner = join(repoRoot, 'scripts', 'eval-acp-tck.mjs')
 const fixture = join(repoRoot, 'scripts', 'fixtures', 'acp-tck-extension.ts')
 const pinnedRevision = '3d46e2168aa3c23fe3853d539141a65a54d6a880'
-const setupUvSha = '07a047e608db84b3d8c06cd9a7c7dcc9c355c18e'
+const setupUvSha = '1db35dd8eee11c5894872e0b383ae6c406cf738d'
 const isWindows = process.platform === 'win32'
 
 test('eval:tck builds the adapter, runs the tck runner, and pins the same revision everywhere', () => {
@@ -63,10 +63,10 @@ test('CI runs the pinned TCK as a diagnostics job that tolerates verdict exits a
   assert.ok(job.includes(`ref: ${pinnedRevision}`), 'the tck job must pin the upstream revision')
   assert.ok(
     job.includes(`astral-sh/setup-uv@${setupUvSha}`),
-    'the tck job must pin setup-uv to the verified v10.3.2 commit SHA'
+    'the tck job must pin setup-uv to the verified v10.4.0 commit SHA'
   )
   assert.ok(
-    job.includes('npm install --global @earendil-works/pi-coding-agent@1.4.0'),
+    job.includes('npm install --global @earendil-works/pi-coding-agent@1.7.0'),
     'the tck job must install the pinned pi'
   )
   assert.ok(job.includes('PI_ACP_TCK_DIR'), 'the tck job must point the runner at its checkout')
