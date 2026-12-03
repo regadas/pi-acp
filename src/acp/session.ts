@@ -11,6 +11,8 @@ import type {
 import type { AcpClient } from './client.js'
 import { fileSnapshot } from './file-snapshot.js'
 import { createHash, randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import type { ChildConfirmation } from '../pi-rpc/child-confirm.js'
 import {
   PiRpcProcess,
   PiRpcRequestTimeoutError,
@@ -441,6 +443,8 @@ export class PiAcpSession {
   // survives disappearance (unlike the observable map) so a child that
   // reappears in a later snapshot is not messaged twice in the same turn.
   private readonly subagentMessaged = new Set<string>()
+  private readonly childConfirmTargets = new Set<string>()
+  private readonly childConfirmations = new Set<AbortController>()
 
   // Ensure `session/update` notifications are sent in order and can be awaited
   // before completing a `session/prompt` request.
@@ -488,6 +492,7 @@ export class PiAcpSession {
     this.genericBashCoalesceBytes = opts.genericBashCoalesceBytes ?? GENERIC_BASH_COALESCE_BYTES
 
     this.unsubscribe = this.proc.onEvent(ev => this.handlePiEvent(ev))
+    this.proc.childConfirmation?.setHandler((request, signal) => this.confirmChild(request, signal))
     // Intentionally never unsubscribed: onTermination fires at most once and
     // is the only path that settles an accepted turn when the child dies
     // mid-run (including a teardown that races an in-flight prompt).
@@ -1168,6 +1173,7 @@ export class PiAcpSession {
     this.drainPendingUiRequests()
     this.cancelRequested = true
     if (this.pendingTurn) this.pendingTurn.cancelled = true
+    for (const controller of this.childConfirmations) controller.abort()
 
     const queued = this.turnQueue.splice(0, this.turnQueue.length)
     if (queued.length) {
@@ -1309,6 +1315,7 @@ export class PiAcpSession {
     this.drainPendingUiRequests()
     this.cancelRequested = true
     if (this.pendingTurn) this.pendingTurn.cancelled = true
+    for (const controller of this.childConfirmations) controller.abort()
 
     // An adapter command settles as cancelled when disposal rejects its
     // pending RPC; marking it here keeps that invariant local to the session
@@ -3505,7 +3512,20 @@ export class PiAcpSession {
     const tracked = this.subagentChildren ?? new Map()
     this.subagentChildren = tracked
     const seen = new Set<string>()
-    for (const child of collectSubagentChildren(snapshot.runs)) {
+    const children = collectSubagentChildren(snapshot.runs)
+    const directRuns = new Set(
+      children.filter(child => child.kind === 'subagent' && child.parentId === null).map(child => child.id)
+    )
+    this.childConfirmTargets.clear()
+    for (const source of children) {
+      const directStep =
+        this.proc.childConfirmation &&
+        source.kind === 'step' &&
+        source.parentId !== null &&
+        directRuns.has(source.parentId) &&
+        /^step:\d+$/.test(source.id)
+      const child = directStep ? { ...source, id: `${source.parentId}/${source.id}` } : source
+      if (directStep && child.state.state === 'running') this.childConfirmTargets.add(child.id)
       seen.add(child.id)
       this.emit(subagentUpdateFor(child, snapshot.omitted))
       if (!this.subagentMessaged.has(child.id)) {
@@ -3530,12 +3550,71 @@ export class PiAcpSession {
   private settleSubagentChildren(): void {
     const tracked = this.subagentChildren
     this.subagentChildren = null
+    this.childConfirmTargets.clear()
+    for (const controller of this.childConfirmations) controller.abort()
     // Cleared even when nothing was tracked: a future mid-turn map reset
     // must never leak messaged ids into the next turn.
     this.subagentMessaged.clear()
     if (!tracked) return
     for (const [id, running] of tracked) {
       if (running) this.emit(subagentUnknownUpdate(id))
+    }
+  }
+
+  private async confirmChild(request: ChildConfirmation, socketSignal: AbortSignal): Promise<boolean> {
+    const turn = this.pendingTurn
+    if (!turn || !this.supportsSubagentUpdates) return false
+    const key = `${request.runId}/step:${request.index}`
+    const controller = new AbortController()
+    this.childConfirmations.add(controller)
+    const signal = AbortSignal.any([socketSignal, controller.signal])
+    const ownsRequest = () =>
+      !signal.aborted && !this.cancelRequested && !this.closing && !turn.cancelled && this.pendingTurn === turn
+    try {
+      const expires = performance.now() + 5000
+      while (ownsRequest() && !this.childConfirmTargets.has(key) && performance.now() < expires) {
+        await delay(25, undefined, { signal })
+      }
+      if (!ownsRequest() || !this.childConfirmTargets.has(key)) return false
+      await this.flushEmits()
+      if (!ownsRequest() || !this.childConfirmTargets.has(key)) return false
+      const sessionId = key
+      const toolCall = {
+        toolCallId: `pi-child-ui-${randomUUID()}`,
+        title: compactPlainTitle(request.title) ?? 'Pi child confirmation',
+        kind: 'other' as const,
+        status: 'pending' as const,
+        rawInput: { method: 'confirm', message: request.message }
+      }
+      await this.conn.sessionUpdate({ sessionId, update: { sessionUpdate: 'tool_call', ...toolCall } })
+      if (!ownsRequest()) return false
+      let confirmed = false
+      try {
+        const response = await this.conn.requestPermission(
+          { sessionId, toolCall, options: CONFIRM_PERMISSION_OPTIONS },
+          { cancellationSignal: signal }
+        )
+        confirmed =
+          ownsRequest() &&
+          this.childConfirmTargets.has(key) &&
+          response.outcome.outcome === 'selected' &&
+          response.outcome.optionId === 'yes'
+        return confirmed
+      } finally {
+        if (ownsRequest())
+          await this.conn.sessionUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: toolCall.toolCallId,
+              status: confirmed ? 'completed' : 'failed'
+            }
+          })
+      }
+    } catch {
+      return false
+    } finally {
+      this.childConfirmations.delete(controller)
     }
   }
 
