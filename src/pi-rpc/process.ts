@@ -7,6 +7,7 @@ import { appendPathSegments } from './raw-path.js'
 import { WORKSPACE_ROOTS_ENV } from './workspace-instructions.js'
 import { LfLineDecoder } from './line-decoder.js'
 import { assertSupportedPiVersion, PiVersionError } from './version.js'
+import { CHILD_CONFIRM_ENV, openChildConfirmation, type ChildConfirmationServer } from './child-confirm.js'
 import {
   decodeLifecycleWidget,
   decodePiRecord,
@@ -176,6 +177,8 @@ export class PiRpcProcess {
   /** One-shot marker that an unexpected quarantine made the channel unusable. */
   private channelUnusable = false
   private channelUnusableHandlers: Array<() => void> = []
+
+  childConfirmation?: ChildConfirmationServer
 
   private constructor(child: ChildProcessWithoutNullStreams, opts?: PiRpcProcessOptions) {
     this.child = child
@@ -450,6 +453,10 @@ export class PiRpcProcess {
     // Workspace roots are child-only configuration: copy the environment
     // instead of mutating the adapter's own process.env.
     const env: NodeJS.ProcessEnv = { ...process.env }
+    delete env[CHILD_CONFIRM_ENV]
+    const childConfirmation =
+      process.env.PI_ACP_ENABLE_CHILD_CONFIRM === '1' ? await openChildConfirmation() : undefined
+    if (childConfirmation) env[CHILD_CONFIRM_ENV] = childConfirmation.endpoint
     if (params.additionalDirectories?.length) {
       env[WORKSPACE_ROOTS_ENV] = JSON.stringify(params.additionalDirectories)
     } else {
@@ -483,6 +490,8 @@ export class PiRpcProcess {
             }
           : undefined
     )
+    proc.childConfirmation = childConfirmation
+    if (childConfirmation) child.once('close', childConfirmation.close)
     void proc.whenTerminated().then(cleanupEmptySession)
 
     // The OS child is alive now. Hand it to its owner before the first await
