@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { findExecutableOnPath, isBunRunnableEntry } from '../src/pi-rpc/command.ts'
-import { withSmokeAgent } from './smoke-client.mjs'
+import { readJsonLines, withSmokeAgent } from './smoke-client.mjs'
 
 /**
  * Classifies the default launch with the adapter's production helpers
@@ -206,12 +206,7 @@ process.on('SIGTERM', () => child.kill('SIGTERM'));
 child.on('exit', code => process.exit(code ?? 1));
 `
 )
-const trace = async () =>
-  (await readFile(tracePath, 'utf8'))
-    .trim()
-    .split('\n')
-    .filter(Boolean)
-    .map(line => JSON.parse(line))
+const trace = () => readJsonLines(tracePath)
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const waitTrace = async (predicate, after = 0) => {
   const deadline = Date.now() + 10_000

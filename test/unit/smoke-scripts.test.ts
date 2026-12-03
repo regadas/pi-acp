@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 for (const mode of ['success', 'error', 'early-exit', 'timeout', 'malformed', 'spawn-error']) {
   test(`smoke-client: ${mode} cannot produce false success or wait indefinitely`, () => {
@@ -38,4 +41,27 @@ test('manual provider probes refuse execution without explicit opt-in', () => {
     assert.notEqual(result.status, 0)
     assert.match(result.stderr, /PI_ACP_MANUAL_PROVIDER=1/)
   }
+})
+
+test('readJsonLines ignores an unterminated trailing write and rejects malformed complete lines', async t => {
+  const { readJsonLines } = (await import(new URL('../../scripts/smoke-client.mjs', import.meta.url).href)) as {
+    readJsonLines: (filePath: string) => Promise<unknown[]>
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'pi-acp-jsonl-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const traceFile = join(dir, 'trace.jsonl')
+
+  assert.deepEqual(await readJsonLines(traceFile), [])
+
+  writeFileSync(traceFile, '{"a":1')
+  assert.deepEqual(await readJsonLines(traceFile), [])
+
+  writeFileSync(traceFile, '{"a":1}\n{"b":2}\n{"partial":"cut')
+  assert.deepEqual(await readJsonLines(traceFile), [{ a: 1 }, { b: 2 }])
+
+  writeFileSync(traceFile, '{"a":1}\n\n{"b":2}\n')
+  assert.deepEqual(await readJsonLines(traceFile), [{ a: 1 }, { b: 2 }])
+
+  writeFileSync(traceFile, 'not-json\n')
+  await assert.rejects(() => readJsonLines(traceFile), SyntaxError)
 })
