@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { readFile } from 'node:fs/promises'
 
 /** Manual probes use the built adapter; every response and shutdown must succeed. */
 export async function withSmokeAgent(
@@ -134,4 +135,22 @@ export async function smokePrompt(client, sessionId, text) {
 export function requireProviderOptIn() {
   if (process.env.PI_ACP_MANUAL_PROVIDER !== '1')
     throw new Error('Manual provider-generating probe: set PI_ACP_MANUAL_PROVIDER=1 to opt in')
+}
+
+// Ignore an unterminated trailing line observed mid-append while a child writes concurrently.
+export async function readJsonLines(filePath) {
+  let raw
+  try {
+    raw = await readFile(filePath, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return []
+    throw error
+  }
+  const end = raw.lastIndexOf('\n')
+  if (end < 0) return []
+  return raw
+    .slice(0, end)
+    .split('\n')
+    .filter(Boolean)
+    .map(line => JSON.parse(line))
 }

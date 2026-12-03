@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { withSmokeAgent } from './smoke-client.mjs'
+import { readJsonLines, withSmokeAgent } from './smoke-client.mjs'
 
 // Genuine installed Pi + the user's clean read-only git-main pi-subagents checkout.
 // The package version label is not runtime identity: the exact git revision is verified.
@@ -71,11 +71,7 @@ const chunk = text => update => update.sessionUpdate === 'agent_message_chunk' &
 const runScenario = async scenario => {
   const root = await mkdtemp(join(tmpdir(), `pi-acp-completion-${scenario.name.toLowerCase()}-`))
   const wrapper = join(root, 'pi-wrapper.mjs')
-  const records = async () =>
-    (await readFile(join(root, 'stock.jsonl'), 'utf8').catch(() => ''))
-      .split('\n')
-      .filter(Boolean)
-      .map(line => JSON.parse(line))
+  const records = () => readJsonLines(join(root, 'stock.jsonl'))
   const wait = async (predicate, label, budget = 45_000) => {
     const deadline = Date.now() + budget
     for (;;) {

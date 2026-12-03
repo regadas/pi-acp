@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { withSmokeAgent } from './smoke-client.mjs'
+import { readJsonLines, withSmokeAgent } from './smoke-client.mjs'
 
 // Genuine installed Pi + the user's clean read-only git-main pi-subagents checkout.
 // The package version label is not runtime identity: the exact git revision is verified.
@@ -37,8 +37,7 @@ const wrapper = join(root, 'pi-wrapper.mjs')
 const checks = []
 const acpMessages = []
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-const records = async () =>
-  (await readFile(join(root, 'stock.jsonl'), 'utf8').catch(() => '')).split('\n').filter(Boolean).map(JSON.parse)
+const records = () => readJsonLines(join(root, 'stock.jsonl'))
 const wait = async predicate => {
   const deadline = Date.now() + 15000
   for (;;) {
