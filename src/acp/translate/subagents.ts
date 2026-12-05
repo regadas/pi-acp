@@ -1,4 +1,5 @@
 import type { SessionUpdate, StateUpdate, SubagentUpdate } from '@agentclientprotocol/sdk/unstable'
+import { isValidAbsolutePath } from '../paths.js'
 
 /**
  * pi-subagents async-status widget snapshots (see the extension's
@@ -21,6 +22,7 @@ type SubagentSnapshotNode = {
   kind: SubagentNodeKind
   label: string
   state: SubagentNodeState
+  cwd?: string
   agent?: string
   model?: string
   thinking?: string
@@ -42,6 +44,7 @@ type SubagentChild = {
   label: string
   description: string
   state: StateUpdate
+  cwd?: string
 }
 
 const NODE_STATES: ReadonlySet<string> = new Set([
@@ -112,6 +115,7 @@ function parseSnapshotNode(source: unknown, depth: number): SubagentSnapshotNode
     label: typeof record.label === 'string' && record.label ? record.label : id,
     state
   }
+  if (isValidAbsolutePath(record.cwd)) node.cwd = record.cwd
   if (typeof record.agent === 'string' && record.agent) node.agent = record.agent
   if (typeof record.model === 'string' && record.model) node.model = record.model
   if (typeof record.thinking === 'string' && record.thinking) node.thinking = record.thinking
@@ -151,7 +155,8 @@ export function collectSubagentChildren(runs: readonly SubagentSnapshotNode[]): 
         parentId,
         label: node.label,
         description: describeSubagentNode(node),
-        state: subagentStateFor(node.state)
+        state: subagentStateFor(node.state),
+        ...(node.cwd ? { cwd: node.cwd } : {})
       })
       if (node.children) visit(node.children, node.id)
     }
@@ -199,6 +204,7 @@ export function subagentUpdateFor(child: SubagentChild, omitted?: SubagentSnapsh
     description: child.description,
     capabilities: {},
     state: child.state,
+    ...(child.cwd ? { cwd: child.cwd } : {}),
     _meta: {
       piSubagents: {
         kind: child.kind,
@@ -208,6 +214,25 @@ export function subagentUpdateFor(child: SubagentChild, omitted?: SubagentSnapsh
     }
   }
   return update
+}
+
+/**
+ * Extracts the child session id from a completed `subagent` tool result's
+ * `details` (`asyncId`, falling back to `runId` when `asyncId` is absent).
+ */
+export function subagentResultSessionId(result: unknown): string | undefined {
+  const details = (result as { details?: unknown } | null | undefined)?.details
+  if (!details || typeof details !== 'object' || Array.isArray(details)) return undefined
+  const record = details as { asyncId?: unknown; runId?: unknown }
+  if (typeof record.asyncId === 'string') {
+    const trimmed = record.asyncId.trim()
+    if (trimmed.length > 0) return trimmed
+  }
+  if (typeof record.runId === 'string') {
+    const trimmed = record.runId.trim()
+    if (trimmed.length > 0) return trimmed
+  }
+  return undefined
 }
 
 /** Final snapshot when a child's activity became unobservable (turn settled or child disappeared). */

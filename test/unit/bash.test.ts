@@ -6,7 +6,9 @@ import {
   bashOrderedContent,
   bashOutputDelta,
   bashOutputSnapshot,
+  bashOutputUpdate,
   bashResultFields,
+  encodeTerminalOutputBase64,
   type BashOutputSnapshot
 } from '../../src/acp/translate/bash.js'
 
@@ -520,4 +522,70 @@ test('bashOrderedContent & bashOutputDelta: preserve CRLF bytes across fences, s
     truncated(w3, { totalLines: 2002, totalBytes: b0 + 11, outputLines: 2000 }).snapshot
   ])
   assert.deepEqual(rolling, [w1, '\r\n', 'next\r'])
+})
+
+test('bashOutputUpdate & encodeTerminalOutputBase64: clean incremental deltas append, truncation gaps/discontinuities replace, CRLF preserved', () => {
+  // Clean incremental append with CRLF preservation.
+  const s1 = complete('line1\r\n')
+  const s2 = complete('line1\r\nline2\r\n')
+  assert.deepEqual(bashOutputUpdate(undefined, s1), { kind: 'append', data: 'line1\r\n' })
+  assert.deepEqual(bashOutputUpdate(s1, s2), { kind: 'append', data: 'line2\r\n' })
+  assert.equal(Buffer.from(encodeTerminalOutputBase64('line1\r\n'), 'base64').toString('utf8'), 'line1\r\n')
+
+  // Discontinuity on non-truncated rewrite falls back to authoritative replace.
+  const rewritten = complete('different output\n')
+  assert.deepEqual(bashOutputUpdate(s2, rewritten), { kind: 'replace', data: 'different output\n' })
+
+  // Already-truncated first snapshot emits an authoritative replacement.
+  const firstTrunc = truncated(windowText(5, 8), { totalLines: 8, totalBytes: 500, outputLines: 4 }).snapshot
+  assert.deepEqual(bashOutputUpdate(undefined, firstTrunc), { kind: 'replace', data: windowText(5, 8) })
+
+  // Rolling window advancing by 1 line (no skipped lines) stays an incremental append.
+  const slideOne = truncated(windowText(6, 9), { totalLines: 9, totalBytes: 507, outputLines: 4 }).snapshot
+  assert.deepEqual(bashOutputUpdate(firstTrunc, slideOne), { kind: 'append', data: '\nline9' })
+
+  // Truncation gap (window jumps past previous totalLines) falls back to replace.
+  const jumped = truncated(windowText(50, 53), { totalLines: 53, totalBytes: 5000, outputLines: 4 }).snapshot
+  assert.deepEqual(bashOutputUpdate(slideOne, jumped), { kind: 'replace', data: windowText(50, 53) })
+
+  // Byte-partial rollover past the entire window falls back to replace.
+  const cap1 = truncated('x'.repeat(51200), { totalLines: 1, totalBytes: 51201, outputLines: 1 }, true).snapshot
+  const cap2 = truncated('y'.repeat(51200), { totalLines: 1, totalBytes: 112211, outputLines: 1 }, true).snapshot
+  assert.deepEqual(bashOutputUpdate(cap1, cap2), { kind: 'replace', data: 'y'.repeat(51200) })
+
+  // Non-progressed snapshots with regressed counters or changed window text emit replace on v2
+  // while bashOutputDelta preserves its suffix-only v1 behavior.
+  const base = truncated(windowText(5, 8), { totalLines: 8, totalBytes: 500, outputLines: 4 }).snapshot
+  const regressedBytes = truncated(windowText(5, 8), { totalLines: 8, totalBytes: 400, outputLines: 4 }).snapshot
+  assert.deepEqual(bashOutputUpdate(base, regressedBytes), { kind: 'replace', data: windowText(5, 8) })
+  assert.equal(bashOutputDelta(base, regressedBytes), '')
+
+  const regressedLines = truncated(windowText(5, 8), { totalLines: 7, totalBytes: 500, outputLines: 4 }).snapshot
+  assert.deepEqual(bashOutputUpdate(base, regressedLines), { kind: 'replace', data: windowText(5, 8) })
+  assert.equal(bashOutputDelta(base, regressedLines), '')
+
+  const changedWindowSameCounters = truncated(windowText(1, 4), {
+    totalLines: 8,
+    totalBytes: 500,
+    outputLines: 4
+  }).snapshot
+  assert.deepEqual(bashOutputUpdate(base, changedWindowSameCounters), { kind: 'replace', data: windowText(1, 4) })
+  assert.equal(bashOutputDelta(base, changedWindowSameCounters), '')
+
+  // Identical counters and window with a trailing final annotation still appends only the suffix.
+  const annotatedSame = bashOutputSnapshot({
+    content: [{ type: 'text', text: windowText(5, 8) + '\n[truncated]' }],
+    details: {
+      truncation: {
+        truncated: true,
+        truncatedBy: 'lines',
+        totalLines: 8,
+        totalBytes: 500,
+        outputLines: 4,
+        content: windowText(5, 8),
+        lastLinePartial: false
+      }
+    }
+  })
+  assert.deepEqual(bashOutputUpdate(base, annotatedSame), { kind: 'append', data: '\n[truncated]' })
 })

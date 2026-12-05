@@ -274,38 +274,56 @@ function bytePartialTail(next: BashOutputSnapshot, newBytes: number, suffix: str
   return window.subarray(start).toString('utf8') + suffix
 }
 
-export function bashOutputDelta(previous: BashOutputSnapshot | undefined, next: BashOutputSnapshot): string {
+export type BashOutputUpdate = { kind: 'append'; data: string } | { kind: 'replace'; data: string }
+
+type BashOutputStep = { delta: string; discontinuous: boolean }
+
+function computeBashOutputStep(previous: BashOutputSnapshot | undefined, next: BashOutputSnapshot): BashOutputStep {
   // The final result's truncation annotation and exit status follow the window.
   const nextWindow = next.window ?? next.text
   const suffix = next.text.slice(nextWindow.length)
   if (!previous) {
     next.endsAtLineBoundary = inferredAtLineEnd(next, nextWindow)
-    return next.text
+    return { delta: next.text, discontinuous: next.window !== undefined }
   }
   const prevWindow = previous.window ?? previous.text
   if (!prevWindow) {
     next.endsAtLineBoundary = inferredAtLineEnd(next, nextWindow)
-    return next.text
+    return { delta: next.text, discontinuous: next.window !== undefined }
   }
 
-  if (!next.window || !next.coords) return textFallback(previous, prevWindow, next)
+  if (!next.window || !next.coords) {
+    if (next.text.startsWith(prevWindow)) {
+      const delta = next.text.slice(prevWindow.length)
+      next.endsAtLineBoundary = delta ? delta.endsWith('\n') : carriedAtLineEnd(previous, prevWindow)
+      return { delta, discontinuous: false }
+    }
+    return { delta: textFallback(previous, prevWindow, next), discontinuous: true }
+  }
 
   const prevCoords = previous.coords ?? completeSnapshotCoords(prevWindow)
   const progressed = next.coords.totalBytes > prevCoords.totalBytes || next.coords.totalLines > prevCoords.totalLines
   if (!progressed) {
+    const discontinuous =
+      next.coords.totalBytes < prevCoords.totalBytes ||
+      next.coords.totalLines < prevCoords.totalLines ||
+      next.window !== prevWindow
     next.endsAtLineBoundary = carriedAtLineEnd(previous, prevWindow)
-    return suffix
+    return { delta: suffix, discontinuous }
   }
 
   const newLines = next.coords.totalLines - prevCoords.totalLines
   const newBytes = next.coords.totalBytes - prevCoords.totalBytes
-  if (newLines < 0 || newBytes < 0) return textFallback(previous, prevWindow, next)
+  if (newLines < 0 || newBytes < 0) return { delta: textFallback(previous, prevWindow, next), discontinuous: true }
 
   if (newLines === 0) {
     // No new line began: the last line grew and/or its terminator arrived.
     // A native byte-partial window is a byte slice of one huge line and has
     // no whole-line prefix to extend.
-    if (next.coords.lastLinePartial) return bytePartialTail(next, newBytes, suffix)
+    if (next.coords.lastLinePartial) {
+      const windowBytes = Buffer.byteLength(next.window)
+      return { delta: bytePartialTail(next, newBytes, suffix), discontinuous: newBytes >= windowBytes }
+    }
     const atLineEnd = carriedAtLineEnd(previous, prevWindow)
     const shownLine = prevWindow.slice(prevWindow.lastIndexOf('\n') + 1)
     const lastLine = next.window.slice(next.window.lastIndexOf('\n') + 1)
@@ -314,20 +332,23 @@ export function bashOutputDelta(previous: BashOutputSnapshot | undefined, next: 
       const remaining = newBytes - Buffer.byteLength(growth)
       if (remaining === 0) {
         next.endsAtLineBoundary = false
-        return growth + suffix
+        return { delta: growth + suffix, discontinuous: false }
       }
       if (remaining === 1) {
         // A single remaining byte is the terminator, which the native window
         // never includes in its text.
         next.endsAtLineBoundary = true
-        return `${growth}\n` + suffix
+        return { delta: `${growth}\n` + suffix, discontinuous: false }
       }
-      return textFallback(previous, prevWindow, next) // inconsistent coordinates
+      return { delta: textFallback(previous, prevWindow, next), discontinuous: true } // inconsistent coordinates
     }
-    if (next.coords.lastLinePartial === false) return textFallback(previous, prevWindow, next)
+    if (next.coords.lastLinePartial === false) {
+      return { delta: textFallback(previous, prevWindow, next), discontinuous: true }
+    }
     // Foreign metadata without the native partial flag: the single shown
     // line may have byte-rolled past the previous window.
-    return bytePartialTail(next, newBytes, suffix)
+    const windowBytes = Buffer.byteLength(next.window)
+    return { delta: bytePartialTail(next, newBytes, suffix), discontinuous: newBytes >= windowBytes }
   }
 
   // Lines of the window that were already shown: the window starts at
@@ -348,10 +369,12 @@ export function bashOutputDelta(previous: BashOutputSnapshot | undefined, next: 
     if (windowNewlines === alreadyShown - 1) grownStart = newline + 1
     else if (windowNewlines === alreadyShown) freshStart = newline + 1
   }
-  if (windowNewlines + 1 !== next.coords.outputLines) return textFallback(previous, prevWindow, next)
+  if (windowNewlines + 1 !== next.coords.outputLines) {
+    return { delta: textFallback(previous, prevWindow, next), discontinuous: true }
+  }
   if (freshStart === -1) {
     next.endsAtLineBoundary = carriedAtLineEnd(previous, prevWindow)
-    return suffix
+    return { delta: suffix, discontinuous: false }
   }
 
   // The separator state comes from the logical tail: a joined window never
@@ -359,6 +382,7 @@ export function bashOutputDelta(previous: BashOutputSnapshot | undefined, next: 
   // only when the tracked state says so — a rendered delta ending in a
   // newline may just be the separator before an empty tail line.
   const atLineEnd = carriedAtLineEnd(previous, prevWindow)
+  let discontinuous = windowFirstLine > prevCoords.totalLines + 1 || (alreadyShown === 0 && !atLineEnd)
   let prefix = atLineEnd ? '' : '\n'
   if (!atLineEnd && alreadyShown >= 1) {
     // The previously shown window never ends with a newline. When its open
@@ -368,12 +392,37 @@ export function bashOutputDelta(previous: BashOutputSnapshot | undefined, next: 
     const shownLastLine = prevWindow.slice(prevWindow.lastIndexOf('\n') + 1)
     const grown = windowText.slice(grownStart, freshStart - 1)
     if (grown.startsWith(shownLastLine)) prefix = `${grown.slice(shownLastLine.length)}\n`
+    else discontinuous = true
   }
   // The last fresh line's terminator stays owed even when that line is
   // empty and the delta carries no visible text: it lands as the separator
   // of the next update, never as a duplicate.
   next.endsAtLineBoundary = false
-  return prefix + windowText.slice(freshStart) + suffix
+  return { delta: prefix + windowText.slice(freshStart) + suffix, discontinuous }
+}
+
+export function bashOutputDelta(previous: BashOutputSnapshot | undefined, next: BashOutputSnapshot): string {
+  return computeBashOutputStep(previous, next).delta
+}
+
+/**
+ * Classifies a bash snapshot transition for ACP v2 display terminals: clean
+ * incremental growth emits a `terminal_output_chunk` (`append`), while
+ * truncation gaps or discontinuities fall back to an authoritative
+ * `terminal_update.output` replacement (`replace`).
+ */
+export function bashOutputUpdate(previous: BashOutputSnapshot | undefined, next: BashOutputSnapshot): BashOutputUpdate {
+  const step = computeBashOutputStep(previous, next)
+  if (step.discontinuous) {
+    next.endsAtLineBoundary = inferredAtLineEnd(next, next.window ?? next.text)
+    return { kind: 'replace', data: next.text }
+  }
+  return { kind: 'append', data: step.delta }
+}
+
+/** Encode terminal UTF-8 text verbatim (preserving CRLF) as base64 for ACP v2 terminals. */
+export function encodeTerminalOutputBase64(text: string): string {
+  return Buffer.from(text, 'utf8').toString('base64')
 }
 
 export function bashTerminalContent(toolCallId: string): ToolCallContent[] {
