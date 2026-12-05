@@ -1,5 +1,5 @@
-import { RequestError } from '@agentclientprotocol/sdk/unstable'
-import * as v2 from '@agentclientprotocol/sdk/experimental/v2'
+import { RequestError, type AvailableCommand } from '@agentclientprotocol/sdk/unstable'
+import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import { randomUUID } from 'node:crypto'
 import { PiAcpAgent } from '../agent.js'
 import { V2ClientConnection } from './client.js'
@@ -95,6 +95,9 @@ export function createPiAcpV2AgentApp(opts?: {
     return conn
   }
 
+  const currentForegroundState = (sessionId: string): v2.StateUpdate =>
+    (promptCounts.get(sessionId) ?? 0) > 0 ? { state: 'running' } : { state: 'idle' }
+
   const send = async (sessionId: string, update: v2.SessionUpdate): Promise<void> => {
     try {
       await conn?.send(sessionId, update)
@@ -128,7 +131,7 @@ export function createPiAcpV2AgentApp(opts?: {
     .agent({ name: 'pi-acp' })
     .onConnect(connection => {
       const client = new V2ClientConnection(connection.client)
-      const agent = new PiAcpAgent(client, opts?.store)
+      const agent = new PiAcpAgent(client, opts?.store, { supportsDisplayTerminals: true })
       conn = client
       active = agent
       initializeState = 'uninitialized'
@@ -149,6 +152,7 @@ export function createPiAcpV2AgentApp(opts?: {
             initializeState = 'uninitialized'
             opts?.onAgent?.(null)
           }
+          client.dispose()
           agent.dispose()
         },
         { once: true }
@@ -174,9 +178,15 @@ export function createPiAcpV2AgentApp(opts?: {
         throw error
       }
     })
-    .onRequest(v2.methods.agent.session.new, async ctx =>
-      toV2NewSessionResponse(await getInitializedAgent().newSession(v1NewSessionRequest(ctx.params)))
-    )
+    .onRequest(v2.methods.agent.session.new, async ctx => {
+      let availableCommands: AvailableCommand[] | undefined
+      const response = await getInitializedAgent().newSession(v1NewSessionRequest(ctx.params), {
+        onAvailableCommands: commands => {
+          availableCommands = commands
+        }
+      })
+      return toV2NewSessionResponse(response, availableCommands)
+    })
     .onRequest(v2.methods.agent.session.list, async ctx =>
       toV2ListSessionsResponse(await getInitializedAgent().listSessions(ctx.params))
     )
@@ -184,24 +194,40 @@ export function createPiAcpV2AgentApp(opts?: {
       const agent = getInitializedAgent()
       const restore = v1RestoreSessionRequest(ctx.params)
       const client = getConnection()
-      const response =
-        restore.method === 'resume'
-          ? await agent.resumeSession(restore.request)
-          : // Replay runs inside a replay window so replayed entries become
-            // deterministic message upserts (see V2ClientConnection). A
-            // superseded load's buffers drop only once this load has passed
-            // validation and replaced it — a rejected resume must not erase
-            // the active replay's buffered final entry.
-            await client.replaying(ctx.params.sessionId, () =>
-              agent.loadSession(restore.request, {
-                onSupersedingReplay: () => client.supersedeReplayBuffers(ctx.params.sessionId)
-              })
-            )
-      // v2 requires a current-state snapshot after any replay and before the
-      // response: a prompt of this connection still running is foreground work.
-      const state = (promptCounts.get(ctx.params.sessionId) ?? 0) > 0 ? 'running' : 'idle'
-      await send(ctx.params.sessionId, { sessionUpdate: 'state_update', state } as v2.SessionUpdate)
-      return toV2ResumeSessionResponse(response)
+      let availableCommands: AvailableCommand[] | undefined
+      const onAvailableCommands = (commands: AvailableCommand[]) => {
+        availableCommands = commands
+      }
+      const currentStateUpdate = (): v2.SessionUpdate => ({
+        sessionUpdate: 'state_update',
+        ...currentForegroundState(ctx.params.sessionId)
+      })
+      if (restore.method === 'resume') {
+        const response = await agent.resumeSession(restore.request, { onAvailableCommands })
+        // v2 requires a current-state snapshot before the response (never replay_complete without replayFrom).
+        await send(ctx.params.sessionId, currentStateUpdate())
+        return toV2ResumeSessionResponse(response, availableCommands)
+      }
+      // Replay window entry and finalization are fenced inside loadSession so
+      // validation rejections never touch replay state and activeLoads stays
+      // held through replay_complete + state_update.
+      const response = await agent.loadSession(restore.request, {
+        onAvailableCommands,
+        runReplayWindow: body => client.replaying(ctx.params.sessionId, body, currentStateUpdate),
+        consumeBufferedLiveUpdates: updates => client.consumeBufferedLiveUpdates(ctx.params.sessionId, updates)
+      })
+      return toV2ResumeSessionResponse(response, availableCommands)
+    })
+    .onRequest(v2.methods.agent.session.setTitle, ctx => getInitializedAgent().setSessionTitle(ctx.params))
+    .onRequest(v2.methods.agent.session.status, async ctx => {
+      const result = await getInitializedAgent().sessionStatus(ctx.params)
+      if (result.status === 'open') {
+        return {
+          status: 'open',
+          state: currentForegroundState(ctx.params.sessionId)
+        }
+      }
+      return { status: result.status }
     })
     .onRequest(v2.methods.agent.session.close, async ctx => {
       const agent = getInitializedAgent()

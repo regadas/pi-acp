@@ -4,10 +4,34 @@ import type {
   CreateElicitationResponse,
   RequestPermissionRequest,
   RequestPermissionResponse,
-  SessionNotification
+  SessionNotification,
+  SessionUpdate
 } from '@agentclientprotocol/sdk/unstable'
 
 export type RequestOptions = { cancellationSignal?: AbortSignal }
+
+/** ACP v2 display-only terminal updates emitted by the engine on v2 connections. */
+export type DisplayTerminalUpdate =
+  | {
+      sessionUpdate: 'terminal_update'
+      terminalId: string
+      command?: string | null
+      cwd?: string | null
+      output?: { data: string } | null
+      exitStatus?: { exitCode?: number | null; signal?: string | null } | null
+    }
+  | {
+      sessionUpdate: 'terminal_output_chunk'
+      terminalId: string
+      data: string
+    }
+
+export type AcpSessionUpdate = SessionUpdate | DisplayTerminalUpdate
+
+export type AcpSessionNotification = {
+  sessionId: string
+  update: AcpSessionUpdate
+}
 
 /**
  * Narrow client-facing surface the agent calls back into. This is the subset
@@ -16,7 +40,7 @@ export type RequestOptions = { cancellationSignal?: AbortSignal }
  * by {@link ClientConnection} over the SDK's connection-scoped `AgentContext`.
  */
 export interface AcpClient {
-  sessionUpdate(params: SessionNotification): Promise<void>
+  sessionUpdate(params: AcpSessionNotification): Promise<void>
   requestPermission(params: RequestPermissionRequest, options?: RequestOptions): Promise<RequestPermissionResponse>
   createElicitation(params: CreateElicitationRequest, options?: RequestOptions): Promise<CreateElicitationResponse>
 }
@@ -29,8 +53,8 @@ export interface AcpClient {
 export class ClientConnection implements AcpClient {
   constructor(private readonly ctx: AgentContext) {}
 
-  sessionUpdate(params: SessionNotification): Promise<void> {
-    return this.ctx.notify(methods.client.session.update, params)
+  sessionUpdate(params: AcpSessionNotification): Promise<void> {
+    return this.ctx.notify(methods.client.session.update, params as SessionNotification)
   }
 
   requestPermission(params: RequestPermissionRequest, options?: RequestOptions): Promise<RequestPermissionResponse> {

@@ -1,9 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { SessionUpdate } from '@agentclientprotocol/sdk/unstable'
+import type { AcpSessionUpdate } from '../../src/acp/client.js'
 import {
   isTransparentUpdate,
   toV2AvailableCommands,
+  toV2InitializeResponse,
+  toV2NewSessionResponse,
+  toV2ResumeSessionResponse,
   toV2SessionUpdate,
   v1InitializeRequest
 } from '../../src/acp/v2/translate.js'
@@ -68,20 +72,23 @@ test('toV2SessionUpdate: subagent_update and session_message pass through unchan
 })
 
 test('toV2AvailableCommands: tags commands with type: command and inputs with type: text', () => {
+  const v1Commands = [
+    { name: 'compact', description: 'Compact context', input: { hint: 'instructions' } },
+    { name: 'clear', description: 'Clear session' }
+  ]
+  const expectedV2 = [
+    {
+      type: 'command',
+      name: 'compact',
+      description: 'Compact context',
+      input: { type: 'text', hint: 'instructions' }
+    },
+    { type: 'command', name: 'clear', description: 'Clear session' }
+  ]
+  assert.deepEqual(toV2AvailableCommands(v1Commands), expectedV2)
   assert.deepEqual(
-    toV2AvailableCommands([
-      { name: 'compact', description: 'Compact context', input: { hint: 'instructions' } },
-      { name: 'clear', description: 'Clear session' }
-    ]),
-    [
-      {
-        type: 'command',
-        name: 'compact',
-        description: 'Compact context',
-        input: { type: 'text', hint: 'instructions' }
-      },
-      { type: 'command', name: 'clear', description: 'Clear session' }
-    ]
+    toV2SessionUpdate({ sessionUpdate: 'available_commands_update', availableCommands: v1Commands }, undefined),
+    { sessionUpdate: 'available_commands_update', availableCommands: expectedV2 }
   )
 })
 
@@ -114,4 +121,77 @@ test('toV2SessionUpdate & isTransparentUpdate: compaction_update, compaction_sum
     assert.equal(isTransparentUpdate(update), true, `${update.sessionUpdate} must not split streamed messages`)
     assert.equal(toV2SessionUpdate(update, undefined), update)
   }
+})
+
+test('toV2SessionUpdate & isTransparentUpdate: terminal_update and terminal_output_chunk pass through transparently', () => {
+  const updates: AcpSessionUpdate[] = [
+    {
+      sessionUpdate: 'terminal_update',
+      terminalId: 't1',
+      command: 'echo hi',
+      cwd: '/tmp'
+    },
+    {
+      sessionUpdate: 'terminal_output_chunk',
+      terminalId: 't1',
+      data: Buffer.from('hi\r\n', 'utf8').toString('base64')
+    },
+    {
+      sessionUpdate: 'terminal_update',
+      terminalId: 't1',
+      exitStatus: { exitCode: 0 }
+    }
+  ]
+
+  for (const update of updates) {
+    assert.equal(isTransparentUpdate(update), true, `${update.sessionUpdate} must not split streamed messages`)
+    assert.equal(toV2SessionUpdate(update, undefined), update)
+  }
+})
+
+test('toV2SessionUpdate: ToolCallContent::Session passes through cleanly on tool_call_update', () => {
+  const translated = toV2SessionUpdate(
+    {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'sub-1',
+      status: 'completed',
+      content: [
+        { type: 'content', content: { type: 'text', text: 'Started async subagent' } },
+        { type: 'session', sessionId: 'async-42' }
+      ]
+    },
+    undefined
+  )
+  assert.deepEqual(translated, {
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'sub-1',
+    status: 'completed',
+    content: [
+      { type: 'content', content: { type: 'text', text: 'Started async subagent' } },
+      { type: 'session', sessionId: 'async-42' }
+    ]
+  })
+})
+
+test('toV2InitializeResponse advertises title and status capabilities, and setup responses carry availableCommands', () => {
+  const init = toV2InitializeResponse({
+    protocolVersion: 1,
+    agentInfo: { name: 'pi-acp', title: 'pi ACP adapter', version: '0.1.0' }
+  })
+  assert.deepEqual(init.capabilities?.session, {
+    prompt: { image: {}, embeddedContext: {} },
+    delete: {},
+    additionalDirectories: {},
+    title: {},
+    status: {}
+  })
+
+  const commands = [{ name: 'compact', description: 'Compact context', input: { hint: 'instructions' } }]
+  const created = toV2NewSessionResponse({ sessionId: 's1' }, commands)
+  assert.deepEqual(created.availableCommands, [
+    { type: 'command', name: 'compact', description: 'Compact context', input: { type: 'text', hint: 'instructions' } }
+  ])
+  const resumed = toV2ResumeSessionResponse({}, commands)
+  assert.deepEqual(resumed.availableCommands, created.availableCommands)
+  assert.equal(toV2NewSessionResponse({ sessionId: 's1' }, []).availableCommands, undefined)
 })

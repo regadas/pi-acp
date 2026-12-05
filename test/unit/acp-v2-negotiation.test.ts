@@ -4,7 +4,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { client, methods, type Implementation } from '@agentclientprotocol/sdk/unstable'
-import * as v2 from '@agentclientprotocol/sdk/experimental/v2'
+import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import { createPiAcpProtocolRouter } from '../../src/acp/app.js'
 import { acpStreamPair } from '../helpers/fakes.js'
 
@@ -62,7 +62,9 @@ test('router: a v2 initialize selects the v2 chain and its method set only', asy
     session: {
       prompt: { image: {}, embeddedContext: {} },
       delete: {},
-      additionalDirectories: {}
+      additionalDirectories: {},
+      title: {},
+      status: {}
     }
   })
 
@@ -73,7 +75,16 @@ test('router: a v2 initialize selects the v2 chain and its method set only', asy
   )
 
   // v1-only and unadvertised methods are absent from the v2 chain.
-  for (const method of ['session/load', 'authenticate', 'auth/login', 'session/fork', 'session/set_mode']) {
+  for (const method of [
+    'session/load',
+    'authenticate',
+    'auth/login',
+    'auth/status',
+    'session/fork',
+    'session/options',
+    'session/set_mode',
+    'terminal/cancel'
+  ]) {
     await assert.rejects(
       () => withTimeout(conn.agent.request(method as never, {} as never), method),
       (err: unknown) => (err as { code?: number }).code === -32601,

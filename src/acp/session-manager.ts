@@ -17,6 +17,8 @@ type SessionCreateParams = {
   piCommand?: string
   /** Client negotiated the `_meta.terminal_output` tool rendering extension. */
   supportsTerminalOutputMeta?: boolean
+  /** ACP v2 native display-only terminals (`terminal_update` / `terminal_output_chunk`). */
+  supportsDisplayTerminals?: boolean
   /** Client negotiated the unstable `subagents` capability (ACP child sessions). */
   supportsSubagentUpdates?: boolean
   /** Client negotiated `clientCapabilities.session.compaction`. */
@@ -469,6 +471,7 @@ export class SessionManager {
       proc,
       conn: params.conn,
       supportsTerminalOutputMeta: params.supportsTerminalOutputMeta,
+      supportsDisplayTerminals: params.supportsDisplayTerminals,
       supportsSubagentUpdates: params.supportsSubagentUpdates,
       supportsCompactionUpdates: params.supportsCompactionUpdates,
       supportsNotices: params.supportsNotices,

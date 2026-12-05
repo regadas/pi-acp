@@ -1,6 +1,7 @@
 import { RequestError, type ToolCallContent, type SessionUpdate } from '@agentclientprotocol/sdk/unstable'
-import type { AcpClient } from './client.js'
-import { replayEntryId } from './replay-entry-id.js'
+import type { AcpSessionNotification, AcpSessionUpdate } from './client.js'
+import { isValidAbsolutePath } from './paths.js'
+import { replayEntryId, replayUpdate } from './replay-entry-id.js'
 import type { PiAcpSession } from './session.js'
 import {
   translateAssistantContent,
@@ -19,6 +20,7 @@ import {
   bashTerminalExitMeta,
   bashTerminalInfoMeta,
   bashTerminalOutputMeta,
+  encodeTerminalOutputBase64,
   isBashTool
 } from './translate/bash.js'
 
@@ -26,8 +28,10 @@ type ReplayOptions = {
   session: PiAcpSession
   cwd: string
   supportsTerminalOutputMeta: boolean
+  supportsDisplayTerminals?: boolean
   assertActive(): void
-  sendUpdate(update: Parameters<AcpClient['sessionUpdate']>[0]): Promise<void>
+  sendUpdate(update: AcpSessionNotification): Promise<void>
+  consumeBufferedLiveUpdates?: (updates: readonly AcpSessionUpdate[]) => boolean
 }
 
 /**
@@ -39,13 +43,41 @@ function ofEntry(entryId: string, update: SessionUpdate): SessionUpdate {
   return update
 }
 
+function markReplayed(update: AcpSessionUpdate): AcpSessionUpdate {
+  ;(update as AcpSessionUpdate & { [replayUpdate]?: boolean })[replayUpdate] = true
+  return update
+}
+
 export async function replaySessionHistory({
   session,
   cwd,
   supportsTerminalOutputMeta,
+  supportsDisplayTerminals = false,
   assertActive,
-  sendUpdate
+  sendUpdate,
+  consumeBufferedLiveUpdates
 }: ReplayOptions): Promise<void> {
+  const emitReplayed = (notification: AcpSessionNotification): Promise<void> =>
+    sendUpdate({ sessionId: notification.sessionId, update: markReplayed(notification.update) })
+  const validCwd = isValidAbsolutePath(cwd) ? cwd : undefined
+  const emitReplayTerminalStart = async (terminalId: string, command: string | undefined): Promise<void> => {
+    if (!supportsDisplayTerminals) return
+    await emitReplayed({
+      sessionId: session.sessionId,
+      update: {
+        sessionUpdate: 'terminal_update',
+        terminalId,
+        ...(command ? { command } : {}),
+        ...(validCwd ? { cwd: validCwd } : {})
+      }
+    })
+  }
+  const replayBashCardFields = (terminalId: string) =>
+    supportsDisplayTerminals
+      ? { content: bashTerminalContent(terminalId) }
+      : supportsTerminalOutputMeta
+        ? { content: bashTerminalContent(terminalId), _meta: bashTerminalInfoMeta(terminalId, cwd) }
+        : {}
   const proc = session.proc
   // Replay the complete raw active-branch history via pi's get_entries
   // (available on every supported pi version): unlike get_messages it
@@ -116,17 +148,22 @@ export async function replaySessionHistory({
   const openToolCalls = new Map<string, { isBash: boolean }>()
 
   for (const [index, { entryId, message: m }] of records.entries()) {
-    const publishedDeliveries = skippedCustomMessages.get(index)
-    if (publishedDeliveries) {
-      await Promise.all(publishedDeliveries)
+    const published = skippedCustomMessages.get(index)
+    if (published) {
+      await Promise.all(published.deliveries)
       assertActive()
-      continue
+      // On v2 replay, live updates arriving during get_entries are buffered
+      // rather than delivered; consume the buffered live copy and emit the
+      // retained replay:<entryId> upsert before replay_complete instead.
+      if (!consumeBufferedLiveUpdates?.(published.updates)) {
+        continue
+      }
     }
     const role = String(m?.role ?? '')
 
     if (role === 'user') {
       for (const block of translateUserContent(m?.content)) {
-        await sendUpdate({
+        await emitReplayed({
           sessionId: session.sessionId,
           update: ofEntry(entryId, {
             sessionUpdate: 'user_message_chunk',
@@ -143,7 +180,7 @@ export async function replaySessionHistory({
     if (role === 'assistant') {
       for (const block of translateAssistantContent(m?.content)) {
         if (block.kind === 'text') {
-          await sendUpdate({
+          await emitReplayed({
             sessionId: session.sessionId,
             update: ofEntry(entryId, {
               sessionUpdate: 'agent_message_chunk',
@@ -154,7 +191,7 @@ export async function replaySessionHistory({
         }
 
         if (block.kind === 'thinking') {
-          await sendUpdate({
+          await emitReplayed({
             sessionId: session.sessionId,
             update: ofEntry(entryId, {
               sessionUpdate: 'agent_thought_chunk',
@@ -183,23 +220,20 @@ export async function replaySessionHistory({
             : undefined
         ) as { name?: unknown } | undefined
         const locations = toToolCallLocations(block.toolName, block.rawInput, cwd)
-        await sendUpdate({
+        const cmd = isBash ? bashCommand(block.rawInput) : undefined
+        if (isBash) await emitReplayTerminalStart(block.toolCallId, cmd)
+        await emitReplayed({
           sessionId: session.sessionId,
           update: {
             sessionUpdate: 'tool_call',
             toolCallId: block.toolCallId,
             ...(typeof source?.name === 'string' && source.name ? { name: source.name } : {}),
-            title: isBash ? (bashCommand(block.rawInput) ?? block.toolName) : block.toolName,
+            title: isBash ? (cmd ?? block.toolName) : block.toolName,
             kind: isBash ? 'execute' : toToolKind(block.toolName),
             status: 'pending',
             rawInput: block.rawInput,
             ...(locations ? { locations } : {}),
-            ...(isBash && supportsTerminalOutputMeta
-              ? {
-                  content: bashTerminalContent(block.toolCallId),
-                  _meta: bashTerminalInfoMeta(block.toolCallId, cwd)
-                }
-              : {})
+            ...(isBash ? replayBashCardFields(block.toolCallId) : {})
           }
         })
       }
@@ -209,7 +243,7 @@ export async function replaySessionHistory({
     if (role === 'custom') {
       if (m?.display !== true) continue
       for (const block of translateCustomMessageContent(m?.content)) {
-        await sendUpdate({
+        await emitReplayed({
           sessionId: session.sessionId,
           update: ofEntry(entryId, {
             sessionUpdate: 'agent_message_chunk',
@@ -234,22 +268,19 @@ export async function replaySessionHistory({
       openToolCalls.delete(toolCallId)
 
       if (isBashTool(toolName)) {
+        const cmd = bashCommand(m)
         if (!alreadyReplayed) {
-          await sendUpdate({
+          await emitReplayTerminalStart(toolCallId, cmd)
+          await emitReplayed({
             sessionId: session.sessionId,
             update: {
               sessionUpdate: 'tool_call',
               toolCallId,
               name: toolName,
-              title: bashCommand(m) ?? toolName,
+              title: cmd ?? toolName,
               kind: 'execute',
               status: 'in_progress',
-              ...(supportsTerminalOutputMeta
-                ? {
-                    content: bashTerminalContent(toolCallId),
-                    _meta: bashTerminalInfoMeta(toolCallId, cwd)
-                  }
-                : {})
+              ...replayBashCardFields(toolCallId)
             }
           })
         }
@@ -262,8 +293,29 @@ export async function replaySessionHistory({
           type: 'content',
           content: { type: 'image', data: image.data, mimeType: image.mimeType }
         }))
+        if (supportsDisplayTerminals) {
+          await emitReplayed({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'terminal_update',
+              terminalId: toolCallId,
+              output: { data: encodeTerminalOutputBase64(text) },
+              exitStatus: { exitCode: bashExitCode(m, isError) }
+            }
+          })
+          await emitReplayed({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId,
+              status: isError ? 'failed' : 'completed',
+              ...(bashImages.length ? { content: [...bashTerminalContent(toolCallId), ...bashImages] } : {})
+            }
+          })
+          continue
+        }
         const genericContent = bashOrderedContent(m)
-        await sendUpdate({
+        await emitReplayed({
           sessionId: session.sessionId,
           update: {
             sessionUpdate: 'tool_call_update',
@@ -289,7 +341,7 @@ export async function replaySessionHistory({
         // No assistant toolCall block preceded this result (e.g. older
         // session data). Synthesize the initial call so the terminal
         // status transition stays monotonic.
-        await sendUpdate({
+        await emitReplayed({
           sessionId: session.sessionId,
           update: {
             sessionUpdate: 'tool_call',
@@ -304,7 +356,7 @@ export async function replaySessionHistory({
       }
 
       const content: ToolCallContent[] = toolResultToolCallContent(m)
-      await sendUpdate({
+      await emitReplayed({
         sessionId: session.sessionId,
         update: {
           sessionUpdate: 'tool_call_update',
@@ -325,26 +377,45 @@ export async function replaySessionHistory({
       const output = bashResultText(m)
       const exitCode = bashExitCode(m, cancelled)
       const failed = cancelled || exitCode !== 0
+      const cmd = bashCommand(m)
 
-      await sendUpdate({
+      await emitReplayTerminalStart(toolCallId, cmd)
+
+      await emitReplayed({
         sessionId: session.sessionId,
         update: {
           sessionUpdate: 'tool_call',
           toolCallId,
           name: 'bash',
-          title: bashCommand(m) ?? 'bash',
+          title: cmd ?? 'bash',
           kind: 'execute',
           status: 'in_progress',
-          ...(supportsTerminalOutputMeta
-            ? {
-                content: bashTerminalContent(toolCallId),
-                _meta: bashTerminalInfoMeta(toolCallId, cwd)
-              }
-            : {})
+          ...replayBashCardFields(toolCallId)
         }
       })
 
-      await sendUpdate({
+      if (supportsDisplayTerminals) {
+        await emitReplayed({
+          sessionId: session.sessionId,
+          update: {
+            sessionUpdate: 'terminal_update',
+            terminalId: toolCallId,
+            output: { data: encodeTerminalOutputBase64(output) },
+            exitStatus: { exitCode }
+          }
+        })
+        await emitReplayed({
+          sessionId: session.sessionId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId,
+            status: failed ? 'failed' : 'completed'
+          }
+        })
+        continue
+      }
+
+      await emitReplayed({
         sessionId: session.sessionId,
         update: {
           sessionUpdate: 'tool_call_update',
@@ -378,8 +449,28 @@ export async function replaySessionHistory({
         text: 'No result was recorded for this tool call; the session ended before it completed.'
       }
     }
+    if (metadata.isBash && supportsDisplayTerminals) {
+      await emitReplayed({
+        sessionId: session.sessionId,
+        update: {
+          sessionUpdate: 'terminal_update',
+          terminalId: toolCallId,
+          exitStatus: {}
+        }
+      })
+      await emitReplayed({
+        sessionId: session.sessionId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId,
+          status: 'failed',
+          content: [...bashTerminalContent(toolCallId), explanation]
+        }
+      })
+      continue
+    }
     const terminalSettlement = metadata.isBash && supportsTerminalOutputMeta
-    await sendUpdate({
+    await emitReplayed({
       sessionId: session.sessionId,
       update: {
         sessionUpdate: 'tool_call_update',

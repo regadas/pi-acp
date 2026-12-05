@@ -1,5 +1,5 @@
 import { agent as acpAgent, methods, RequestError, type AgentApp } from '@agentclientprotocol/sdk/unstable'
-import { agentProtocolRouter, type AgentProtocolRouter } from '@agentclientprotocol/sdk/experimental/v2'
+import { agentProtocolRouter, type AgentProtocolRouter } from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import { PiAcpAgent } from './agent.js'
 import { ClientConnection } from './client.js'
 import { createPiAcpV2AgentApp } from './v2/app.js'

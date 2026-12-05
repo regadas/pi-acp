@@ -214,3 +214,27 @@ test('advertiseCommands: failed pi discovery falls back only to adapter builtins
   assert.ok(advertisements[0]!.includes('compact'), 'adapter builtins remain available')
   assert.ok(!advertisements[0]!.includes('pi-only'))
 })
+
+test('session.dispose() preserves unexpected quarantine classification when proc was already unexpectedly disposed', async () => {
+  const conn = new GatedConnection()
+  const proc = new FakePiRpcProcess()
+  const session = makeSession(conn, proc)
+
+  // Start an accepted prompt turn.
+  const turn = session.prompt('hello')
+  await new Promise(resolve => setImmediate(resolve))
+
+  // Simulate an unexpected RPC quarantine (e.g. deferred get_commands timeout) before process exit.
+  proc.dispose({ expected: false })
+  assert.equal(session.isUnavailable(), true)
+
+  // Retiring via SessionManager calls session.dispose() with default options: must NOT reclassify as expected cancellation.
+  session.dispose()
+  proc.emitTermination({ code: null, signal: 'SIGTERM', expected: false, stderrTail: 'get_commands timed out' })
+
+  await assert.rejects(
+    () => turn,
+    err => !(err instanceof Error && err.message === 'cancelled'),
+    'an unexpected quarantine retired before exit must fail the turn rather than settle as cancelled'
+  )
+})

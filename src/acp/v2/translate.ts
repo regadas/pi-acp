@@ -1,6 +1,6 @@
 import { RequestError } from '@agentclientprotocol/sdk/unstable'
-import * as v2 from '@agentclientprotocol/sdk/experimental/v2'
-import type { SessionUpdate as V2UnstableSessionUpdate } from '@agentclientprotocol/sdk/experimental/v2/unstable'
+import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
+import type { AcpSessionUpdate } from '../client.js'
 import type {
   AvailableCommand,
   ContentBlock,
@@ -31,36 +31,38 @@ type ChunkSessionUpdate = Extract<
 export type ChunkKind = ChunkSessionUpdate['sessionUpdate']
 
 /** The chunk kind of a v1 session update, or null when the update is not a message chunk. */
-export function chunkUpdateKind(update: SessionUpdate): ChunkKind | null {
+export function chunkUpdateKind(update: AcpSessionUpdate): ChunkKind | null {
   const kind = update.sessionUpdate
   return kind === 'user_message_chunk' || kind === 'agent_message_chunk' || kind === 'agent_thought_chunk' ? kind : null
 }
 
 /**
- * Auxiliary updates (subagents, compaction, notices) are transparent to the
- * connection's open live message and buffered replay entry: ending the open
- * message on each would chop streamed assistant text into separate bubbles;
- * v2 chunks resume under the same messageId.
+ * Auxiliary updates (subagents, compaction, notices, display terminals) are
+ * transparent to the connection's open live message and buffered replay entry:
+ * ending the open message on each would chop streamed assistant text into
+ * separate bubbles; v2 chunks resume under the same messageId.
  */
-export function isTransparentUpdate(update: SessionUpdate): boolean {
+export function isTransparentUpdate(update: AcpSessionUpdate): boolean {
   const kind = update.sessionUpdate
   return (
     kind === 'subagent_update' ||
     kind === 'session_message' ||
     kind === 'compaction_update' ||
     kind === 'compaction_summary_chunk' ||
-    kind === 'notice'
+    kind === 'notice' ||
+    kind === 'terminal_update' ||
+    kind === 'terminal_output_chunk'
   )
 }
 
 /**
- * The v2 form of a v1 session update, or undefined when v2 has no counterpart.
+ * The v2 form of an engine session update, or undefined when v2 has no counterpart.
  * Chunk updates need the id of the message they belong to: v1 allows none, v2
  * requires one. Update kinds without a v2 counterpart throw rather than
  * silently vanishing.
  */
 export function toV2SessionUpdate(
-  update: SessionUpdate,
+  update: AcpSessionUpdate,
   chunkMessageId: string | undefined
 ): v2.SessionUpdate | undefined {
   switch (update.sessionUpdate) {
@@ -94,23 +96,22 @@ export function toV2SessionUpdate(
       return { sessionUpdate: update.sessionUpdate, availableCommands: toV2AvailableCommands(update.availableCommands) }
     case 'config_option_update':
       return { sessionUpdate: update.sessionUpdate, configOptions: toV2ConfigOptions(update.configOptions) }
+    case 'terminal_update':
+    case 'terminal_output_chunk':
+      return update
     case 'session_info_update':
     case 'usage_update':
     case 'compaction_update':
     case 'compaction_summary_chunk':
     case 'notice':
-      // The v1 and v2-stable shapes of these updates are compatible (v1's
-      // explicit compaction status is valid under v2's optional status).
-      return update as v2.SessionUpdate
     case 'subagent_update':
     case 'session_message':
-      // The v1-unstable and v2-unstable shapes of these updates are the
-      // same; the stable v2 union has no members for these draft kinds, so
-      // the identical payload is asserted onto it — unknown variants cross
-      // the v2 wire unchanged.
-      return update as V2UnstableSessionUpdate as v2.SessionUpdate
+      // The v1-unstable and v2-unstable shapes of these updates are compatible.
+      return update as v2.SessionUpdate
     default:
-      throw new Error(`pi-acp: no ACP v2 translation for ${update.sessionUpdate} session update`)
+      throw new Error(
+        `pi-acp: no ACP v2 translation for ${(update as { sessionUpdate: string }).sessionUpdate} session update`
+      )
   }
 }
 
@@ -223,7 +224,9 @@ export function toV2InitializeResponse(response: InitializeResponse): v2.Initial
       session: {
         prompt: { image: {}, embeddedContext: {} },
         delete: {},
-        additionalDirectories: {}
+        additionalDirectories: {},
+        title: {},
+        status: {}
       }
     }
   }
@@ -240,10 +243,14 @@ export function v1NewSessionRequest(params: v2.NewSessionRequest): NewSessionReq
   }
 }
 
-export function toV2NewSessionResponse(response: NewSessionResponse): v2.NewSessionResponse {
+export function toV2NewSessionResponse(
+  response: NewSessionResponse,
+  availableCommands?: readonly AvailableCommand[]
+): v2.NewSessionResponse {
   return {
     sessionId: response.sessionId,
     ...(response.configOptions != null ? { configOptions: toV2ConfigOptions(response.configOptions) } : {}),
+    ...(availableCommands?.length ? { availableCommands: toV2AvailableCommands(availableCommands) } : {}),
     ...(response._meta != null ? { _meta: response._meta } : {})
   }
 }
@@ -272,9 +279,13 @@ export function v1RestoreSessionRequest(
   )
 }
 
-export function toV2ResumeSessionResponse(response: ResumeSessionResponse): v2.ResumeSessionResponse {
+export function toV2ResumeSessionResponse(
+  response: ResumeSessionResponse,
+  availableCommands?: readonly AvailableCommand[]
+): v2.ResumeSessionResponse {
   return {
     ...(response.configOptions != null ? { configOptions: toV2ConfigOptions(response.configOptions) } : {}),
+    ...(availableCommands?.length ? { availableCommands: toV2AvailableCommands(availableCommands) } : {}),
     ...(response._meta != null ? { _meta: response._meta } : {})
   }
 }

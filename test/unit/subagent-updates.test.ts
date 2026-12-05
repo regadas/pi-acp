@@ -500,3 +500,183 @@ test('invalid nodes are skipped without dropping their valid siblings', async ()
     ['good']
   )
 })
+
+test('optional absolute cwd passes through on subagent_update; relative, invalid, or omitted cwd is never fabricated', async () => {
+  const { conn, proc, session } = harness(true)
+  const turn = ownedTurn(proc, session)
+  proc.emit(
+    widget(
+      snapshot([
+        node({ id: 'posix', cwd: '/Users/dev/worktree', state: 'complete' }),
+        node({ id: 'win-drive', cwd: 'C:\\Users\\dev\\repo', state: 'complete' }),
+        node({ id: 'win-slash', cwd: 'D:/work/repo', state: 'complete' }),
+        node({ id: 'win-unc', cwd: '\\\\server\\share\\dir', state: 'complete' }),
+        node({ id: 'relative', cwd: 'relative/sub', state: 'complete' }),
+        node({ id: 'dot-rel', cwd: './sub', state: 'complete' }),
+        node({ id: 'drive-rel', cwd: 'C:sub', state: 'complete' }),
+        node({ id: 'root-rel', cwd: '\\sub', state: 'complete' }),
+        node({ id: 'bad-unc', cwd: '\\\\server', state: 'complete' }),
+        node({ id: 'ctrl-char', cwd: '/tmp/bad\npath', state: 'complete' }),
+        node({ id: 'absent', state: 'complete' })
+      ])
+    )
+  )
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await turn, 'end_turn')
+
+  const byId = new Map(subagentUpdates(conn).map(update => [update.sessionId, update]))
+  assert.equal(byId.get('posix')?.cwd, '/Users/dev/worktree')
+  assert.equal(byId.get('win-drive')?.cwd, 'C:\\Users\\dev\\repo')
+  assert.equal(byId.get('win-slash')?.cwd, 'D:/work/repo')
+  assert.equal(byId.get('win-unc')?.cwd, '\\\\server\\share\\dir')
+  for (const id of ['relative', 'dot-rel', 'drive-rel', 'root-rel', 'bad-unc', 'ctrl-char', 'absent']) {
+    assert.equal('cwd' in (byId.get(id) ?? {}), false, `${id} must omit cwd`)
+  }
+})
+
+test('subagent tool completion emits ToolCallContent::Session only for announced trimmed ids on owned non-error turns', async () => {
+  const { conn, proc, session } = harness(true)
+  const turn = ownedTurn(proc, session)
+
+  // Announce async-1 and run-2 via the subagent-async status widget.
+  proc.emit(widget(snapshot([node({ id: 'async-1' }), node({ id: 'run-2' })])))
+
+  // asyncId takes precedence over runId when both are present, and trims whitespace.
+  proc.emit({ type: 'tool_execution_start', toolCallId: 'sub-1', toolName: 'subagent', args: { task: 'a' } })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'sub-1',
+    toolName: 'subagent',
+    result: {
+      content: [{ type: 'text', text: 'Started async worker' }],
+      details: { asyncId: '  async-1  ', runId: 'run-fallback' }
+    },
+    isError: false
+  })
+
+  // Falls back to trimmed runId when asyncId is absent or whitespace-only.
+  proc.emit({ type: 'tool_execution_start', toolCallId: 'sub-2', toolName: 'subagent', args: { task: 'b' } })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'sub-2',
+    toolName: 'subagent',
+    result: {
+      content: [{ type: 'text', text: 'Started run worker' }],
+      details: { asyncId: '   ', runId: ' run-2 ' }
+    },
+    isError: false
+  })
+
+  // Unannounced child id (e.g. blocking runId or asyncWidget: false) never emits a dangling reference.
+  proc.emit({ type: 'tool_execution_start', toolCallId: 'sub-unannounced', toolName: 'subagent', args: { task: 'u' } })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'sub-unannounced',
+    toolName: 'subagent',
+    result: {
+      content: [{ type: 'text', text: 'Blocking run result' }],
+      details: { runId: 'blocking-run-99' }
+    },
+    isError: false
+  })
+
+  // Errored subagent tool call never emits a session reference even for an announced id.
+  proc.emit({ type: 'tool_execution_start', toolCallId: 'sub-err', toolName: 'subagent', args: { task: 'e' } })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'sub-err',
+    toolName: 'subagent',
+    result: {
+      content: [{ type: 'text', text: 'Dispatch failed' }],
+      details: { asyncId: 'async-1' }
+    },
+    isError: true
+  })
+
+  // Omits session reference when neither asyncId nor runId is present.
+  proc.emit({ type: 'tool_execution_start', toolCallId: 'sub-3', toolName: 'subagent', args: { task: 'c' } })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'sub-3',
+    toolName: 'subagent',
+    result: { content: [{ type: 'text', text: 'No async id' }], details: {} },
+    isError: false
+  })
+
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await turn, 'end_turn')
+
+  // Autonomous run (no owned turn) never emits a session reference even for a previously announced id.
+  proc.emit({ type: 'agent_start' })
+  proc.emit({ type: 'tool_execution_start', toolCallId: 'sub-auto', toolName: 'subagent', args: { task: 'bg' } })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'sub-auto',
+    toolName: 'subagent',
+    result: {
+      content: [{ type: 'text', text: 'Autonomous worker' }],
+      details: { asyncId: 'async-1' }
+    },
+    isError: false
+  })
+  proc.emit({ type: 'agent_settled' })
+  await tick()
+
+  const toolEnd = (id: string, status: 'completed' | 'failed' = 'completed') =>
+    conn.updates
+      .map(entry => entry.update)
+      .find(
+        (update): update is Extract<SessionUpdateMsg['update'], { sessionUpdate: 'tool_call_update' }> =>
+          update.sessionUpdate === 'tool_call_update' && update.toolCallId === id && update.status === status
+      )
+
+  assert.deepEqual(toolEnd('sub-1')?.content, [
+    { type: 'content', content: { type: 'text', text: 'Started async worker' } },
+    { type: 'session', sessionId: 'async-1' }
+  ])
+  assert.deepEqual(toolEnd('sub-2')?.content, [
+    { type: 'content', content: { type: 'text', text: 'Started run worker' } },
+    { type: 'session', sessionId: 'run-2' }
+  ])
+  assert.deepEqual(toolEnd('sub-unannounced')?.content, [
+    { type: 'content', content: { type: 'text', text: 'Blocking run result' } }
+  ])
+  assert.deepEqual(toolEnd('sub-err', 'failed')?.content, [
+    { type: 'content', content: { type: 'text', text: 'Dispatch failed' } }
+  ])
+  assert.deepEqual(toolEnd('sub-3')?.content, [{ type: 'content', content: { type: 'text', text: 'No async id' } }])
+  assert.deepEqual(toolEnd('sub-auto')?.content, [
+    { type: 'content', content: { type: 'text', text: 'Autonomous worker' } }
+  ])
+})
+
+test('subagent tool completion omits ToolCallContent::Session when subagents capability was not negotiated', async () => {
+  const { conn, proc, session } = harness(false)
+  const turn = ownedTurn(proc, session)
+
+  proc.emit(widget(snapshot([node({ id: 'async-1' })])))
+  proc.emit({ type: 'tool_execution_start', toolCallId: 'sub-unneg', toolName: 'subagent', args: { task: 'a' } })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'sub-unneg',
+    toolName: 'subagent',
+    result: {
+      content: [{ type: 'text', text: 'Started worker' }],
+      details: { asyncId: 'async-1' }
+    },
+    isError: false
+  })
+
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await turn, 'end_turn')
+
+  const end = conn.updates
+    .map(entry => entry.update)
+    .find(
+      (update): update is Extract<SessionUpdateMsg['update'], { sessionUpdate: 'tool_call_update' }> =>
+        update.sessionUpdate === 'tool_call_update' &&
+        update.toolCallId === 'sub-unneg' &&
+        update.status === 'completed'
+    )
+  assert.deepEqual(end?.content, [{ type: 'content', content: { type: 'text', text: 'Started worker' } }])
+})

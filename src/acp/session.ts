@@ -3,13 +3,14 @@ import type {
   ContentBlock,
   PermissionOption,
   SessionConfigOption,
-  SessionUpdate,
   ToolCallContent,
   ToolCallLocation,
   Usage
 } from '@agentclientprotocol/sdk/unstable'
-import type { AcpClient } from './client.js'
+import type { AcpClient, AcpSessionNotification, AcpSessionUpdate } from './client.js'
 import { fileSnapshot } from './file-snapshot.js'
+import { isValidAbsolutePath } from './paths.js'
+import { sessionSourceSeq } from './replay-entry-id.js'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   PiRpcProcess,
@@ -27,11 +28,13 @@ import {
   bashOrderedContent,
   bashOutputDelta,
   bashOutputSnapshot,
+  bashOutputUpdate,
   bashResultText,
   bashTerminalContent,
   bashTerminalExitMeta,
   bashTerminalInfoMeta,
   bashTerminalOutputMeta,
+  encodeTerminalOutputBase64,
   isBashTool,
   type BashOutputSnapshot
 } from './translate/bash.js'
@@ -41,6 +44,7 @@ import {
   collectSubagentChildren,
   decodeSubagentSnapshotWidget,
   subagentAnnouncementMessage,
+  subagentResultSessionId,
   subagentUnknownUpdate,
   subagentUpdateFor
 } from './translate/subagents.js'
@@ -204,6 +208,7 @@ type PendingCustomMessage = {
 
 type PublishedCustomMessage = PendingCustomMessage & {
   deliveries: Promise<void>[]
+  updates: AcpSessionUpdate[]
 }
 
 type PermissionResponse = Awaited<ReturnType<AcpClient['requestPermission']>>
@@ -295,7 +300,10 @@ function customMessageIdentity(message: unknown, blocks: TranslatedUserBlock[]):
   ])
 }
 
+let nextSessionSourceSeq = 0
+
 export class PiAcpSession {
+  readonly sourceSeq = ++nextSessionSourceSeq
   readonly sessionId: string
   readonly cwd: string
   /** Additional workspace roots the child pi was configured with. */
@@ -330,6 +338,8 @@ export class PiAcpSession {
   // Fabricated terminal references and terminal_* metadata are a negotiated
   // extension; never expose them to a client that did not opt in.
   private readonly supportsTerminalOutputMeta: boolean
+  // ACP v2 native display-only terminals (`terminal_update` / `terminal_output_chunk`).
+  private readonly supportsDisplayTerminals: boolean
   // The unstable `subagents` client capability gates every subagent_update /
   // session_message emission for pi-subagents child sessions.
   private readonly supportsSubagentUpdates: boolean
@@ -424,6 +434,7 @@ export class PiAcpSession {
   private bashToolCallIds = new Set<string>()
   private subagentToolCallIds = new Set<string>()
   private bashOutputSnapshots = new Map<string, BashOutputSnapshot>()
+  private v2TerminalCommands = new Map<string, string | undefined>()
   // Last emitted in_progress measure per generic bash tool call, with its kind:
   // native totalBytes and escape-aware raw-text bytes are never compared, so
   // a kind change always flushes.
@@ -441,6 +452,9 @@ export class PiAcpSession {
   // survives disappearance (unlike the observable map) so a child that
   // reappears in a later snapshot is not messaged twice in the same turn.
   private readonly subagentMessaged = new Set<string>()
+  // Child session ids announced via `subagent_update` on this session;
+  // gates `ToolCallContent::Session` so unannounced ids are never referenced.
+  private readonly announcedSubagentIds = new Set<string>()
 
   // Ensure `session/update` notifications are sent in order and can be awaited
   // before completing a `session/prompt` request.
@@ -462,6 +476,7 @@ export class PiAcpSession {
     conn: AcpClient
     supportsElicitationForm?: boolean
     supportsTerminalOutputMeta?: boolean
+    supportsDisplayTerminals?: boolean
     supportsSubagentUpdates?: boolean
     supportsCompactionUpdates?: boolean
     supportsNotices?: boolean
@@ -480,6 +495,7 @@ export class PiAcpSession {
     this.conn = opts.conn
     this.supportsElicitationForm = opts.supportsElicitationForm ?? false
     this.supportsTerminalOutputMeta = opts.supportsTerminalOutputMeta ?? false
+    this.supportsDisplayTerminals = opts.supportsDisplayTerminals ?? false
     this.supportsSubagentUpdates = opts.supportsSubagentUpdates ?? false
     this.supportsCompactionUpdates = opts.supportsCompactionUpdates ?? false
     this.supportsNotices = opts.supportsNotices ?? false
@@ -671,9 +687,11 @@ export class PiAcpSession {
 
   dispose(options?: { expected?: boolean }): void {
     this.drainPendingUiRequests()
+    this.announcedSubagentIds.clear()
     if (this.disposed) return
     this.disposed = true
-    this.disposalExpected = options?.expected ?? true
+    const procUnexpected = Boolean((this.proc as { isUnexpectedlyDisposed?: () => boolean }).isUnexpectedlyDisposed?.())
+    this.disposalExpected = options?.expected ?? !procUnexpected
     // Classified after the disposal flags are set, so a fault quarantine
     // (`expected: false`, e.g. lifecycle ambiguity or a timed-out RPC) rejects
     // the work it kills instead of reporting a benign cancellation for a
@@ -748,7 +766,7 @@ export class PiAcpSession {
     messages: unknown[],
     throughSequence: number,
     publishedMessages: PublishedCustomMessage[]
-  ): Map<number, Promise<void>[]> {
+  ): Map<number, { deliveries: Promise<void>[]; updates: AcpSessionUpdate[] }> {
     const publishedByIdentity = new Map<string, PublishedCustomMessage[]>()
     for (const message of publishedMessages) {
       if (message.sequence > throughSequence) continue
@@ -757,7 +775,7 @@ export class PiAcpSession {
       else publishedByIdentity.set(message.identity, [message])
     }
 
-    const skippedReplayMessages = new Map<number, Promise<void>[]>()
+    const skippedReplayMessages = new Map<number, { deliveries: Promise<void>[]; updates: AcpSessionUpdate[] }>()
     const replayedByIdentity = new Map<string, number>()
     for (const [index, message] of messages.entries()) {
       const record = message as { role?: unknown; display?: unknown; content?: unknown } | null | undefined
@@ -769,7 +787,7 @@ export class PiAcpSession {
       const identity = customMessageIdentity(message, blocks)
       const published = publishedByIdentity.get(identity)?.shift()
       if (published) {
-        skippedReplayMessages.set(index, published.deliveries)
+        skippedReplayMessages.set(index, { deliveries: published.deliveries, updates: published.updates })
       } else {
         replayedByIdentity.set(identity, (replayedByIdentity.get(identity) ?? 0) + 1)
       }
@@ -803,20 +821,27 @@ export class PiAcpSession {
   private sendPendingCustomMessages(): void {
     const messages = this.pendingCustomMessages.splice(0)
     for (const message of messages) {
-      const deliveries = this.emitCustomMessageBlocks(message.blocks)
-      this.publishedCustomMessagesDuringLoad?.push({ ...message, deliveries })
+      const { deliveries, updates } = this.emitCustomMessageBlocks(message.blocks)
+      this.publishedCustomMessagesDuringLoad?.push({ ...message, deliveries, updates })
     }
   }
 
-  private emitCustomMessageBlocks(blocks: TranslatedUserBlock[]): Promise<void>[] {
-    return blocks.map(block =>
-      this.enqueueUpdate({
+  private emitCustomMessageBlocks(blocks: TranslatedUserBlock[]): {
+    deliveries: Promise<void>[]
+    updates: AcpSessionUpdate[]
+  } {
+    const updates: AcpSessionUpdate[] = []
+    const deliveries = blocks.map(block => {
+      const update: AcpSessionUpdate = {
         sessionUpdate: 'agent_message_chunk',
         content: (block.kind === 'text'
           ? { type: 'text', text: block.text }
           : { type: 'image', data: block.data, mimeType: block.mimeType }) satisfies ContentBlock
-      })
-    )
+      }
+      updates.push(update)
+      return this.enqueueUpdate(update)
+    })
+    return { deliveries, updates }
   }
 
   async prompt(
@@ -1356,6 +1381,15 @@ export class PiAcpSession {
     await this.flushEmits()
   }
 
+  private tagSourceSeq<T extends AcpSessionUpdate>(update: T): T {
+    Object.defineProperty(update, sessionSourceSeq, {
+      value: this.sourceSeq,
+      enumerable: false,
+      configurable: true
+    })
+    return update
+  }
+
   /**
    * `isStale` is evaluated *inside* the ordered chain, not before enqueueing:
    * an update can wait here behind a slow client delivery, and a replacement
@@ -1364,7 +1398,7 @@ export class PiAcpSession {
    * It is opt-in per call so ordinary updates -- including final ones during
    * teardown -- are never suppressed.
    */
-  private enqueueUpdate(update: SessionUpdate, isStale?: () => boolean, onDelivered?: () => void): Promise<void> {
+  private enqueueUpdate(update: AcpSessionUpdate, isStale?: () => boolean, onDelivered?: () => void): Promise<void> {
     const delivery = this.lastEmit.then(async () => {
       if (isStale?.()) return
       if (
@@ -1375,7 +1409,7 @@ export class PiAcpSession {
         return
       await this.conn.sessionUpdate({
         sessionId: this.sessionId,
-        update
+        update: this.tagSourceSeq(update)
       })
       onDelivered?.()
     })
@@ -1387,14 +1421,11 @@ export class PiAcpSession {
     return delivery
   }
 
-  private emit(update: SessionUpdate): void {
+  private emit(update: AcpSessionUpdate): void {
     void this.enqueueUpdate(update)
   }
 
-  sendSessionUpdate(
-    params: Parameters<AcpClient['sessionUpdate']>[0],
-    opts?: { isStale?: () => boolean }
-  ): Promise<void> {
+  sendSessionUpdate(params: AcpSessionNotification, opts?: { isStale?: () => boolean }): Promise<void> {
     if (params.sessionId !== this.sessionId) {
       return Promise.reject(new Error(`session update mismatch: ${params.sessionId}`))
     }
@@ -1570,12 +1601,12 @@ export class PiAcpSession {
       }
       await this.conn.sessionUpdate({
         sessionId: this.sessionId,
-        update: {
+        update: this.tagSourceSeq({
           sessionUpdate: 'compaction_update',
           compactionId: opts.card.id,
           status: finalStatus,
           ...(sanitizedError ? { error: sanitizedError } : {})
-        }
+        })
       })
     })
     this.lastEmit = delivery.catch(() => {})
@@ -1954,11 +1985,53 @@ export class PiAcpSession {
     status: 'pending' | 'in_progress'
     locations?: ToolCallLocation[]
     clearLocations?: boolean
-    includeTerminal: boolean
   }): void {
+    const firstTerminal = !this.bashToolCallIds.has(params.toolCallId)
     this.bashToolCallIds.add(params.toolCallId)
-    const includeTerminal = params.includeTerminal && this.supportsTerminalOutputMeta
-    const title = bashCommand(params.args) ?? params.toolName
+    const command = bashCommand(params.args)
+    const title = command ?? params.toolName
+
+    if (this.supportsDisplayTerminals) {
+      if (firstTerminal) {
+        this.v2TerminalCommands.set(params.toolCallId, command)
+        this.emit({
+          sessionUpdate: 'terminal_update',
+          terminalId: params.toolCallId,
+          ...(command ? { command } : {}),
+          ...(isValidAbsolutePath(this.cwd) ? { cwd: this.cwd } : {})
+        })
+      } else if (command !== undefined && this.v2TerminalCommands.get(params.toolCallId) !== command) {
+        this.v2TerminalCommands.set(params.toolCallId, command)
+        this.emit({
+          sessionUpdate: 'terminal_update',
+          terminalId: params.toolCallId,
+          command
+        })
+      }
+      if (params.sessionUpdate === 'tool_call') {
+        this.emitToolCallInitial({
+          toolCallId: params.toolCallId,
+          name: params.toolName,
+          title,
+          kind: 'execute',
+          status: params.status,
+          locations: params.locations,
+          ...(firstTerminal ? { content: bashTerminalContent(params.toolCallId) } : {})
+        })
+        return
+      }
+      this.emitToolCallDelta(params.toolCallId, {
+        title,
+        kind: 'execute',
+        status: params.status,
+        locations: params.locations,
+        clearLocations: params.clearLocations,
+        ...(firstTerminal ? { content: bashTerminalContent(params.toolCallId) } : {})
+      })
+      return
+    }
+
+    const includeTerminal = firstTerminal && this.supportsTerminalOutputMeta
     if (params.sessionUpdate === 'tool_call') {
       this.emitToolCallInitial({
         toolCallId: params.toolCallId,
@@ -2027,6 +2100,51 @@ export class PiAcpSession {
     result: unknown
     isError?: boolean
   }): void {
+    if (this.supportsDisplayTerminals) {
+      const previous = this.bashOutputSnapshots.get(params.toolCallId)
+      const snapshot = bashOutputSnapshot(params.result)
+      const step = bashOutputUpdate(previous, snapshot)
+      this.bashOutputSnapshots.set(params.toolCallId, snapshot)
+
+      const isTerminal = params.status === 'completed' || params.status === 'failed'
+      const exitStatus = isTerminal ? { exitCode: bashExitCode(params.result, Boolean(params.isError)) } : undefined
+
+      if (step.kind === 'replace') {
+        this.emit({
+          sessionUpdate: 'terminal_update',
+          terminalId: params.toolCallId,
+          output: { data: encodeTerminalOutputBase64(step.data) },
+          ...(exitStatus ? { exitStatus } : {})
+        })
+      } else {
+        if (step.data) {
+          this.emit({
+            sessionUpdate: 'terminal_output_chunk',
+            terminalId: params.toolCallId,
+            data: encodeTerminalOutputBase64(step.data)
+          })
+        }
+        if (exitStatus) {
+          this.emit({
+            sessionUpdate: 'terminal_update',
+            terminalId: params.toolCallId,
+            exitStatus
+          })
+        }
+      }
+
+      const imageContent: ToolCallContent[] = toolResultImageBlocks(params.result).map(image => ({
+        type: 'content',
+        content: { type: 'image', data: image.data, mimeType: image.mimeType }
+      }))
+
+      this.emitToolCallDelta(params.toolCallId, {
+        status: params.status,
+        ...(imageContent.length ? { content: [...bashTerminalContent(params.toolCallId), ...imageContent] } : {})
+      })
+      return
+    }
+
     if (!this.supportsTerminalOutputMeta) {
       // Generic clients get the full accumulated output as ordered standard
       // content — text fenced in place, images kept in source order — and
@@ -2128,6 +2246,16 @@ export class PiAcpSession {
     if (this.settledToolCallIds.has(toolCallId)) return false
     if (this.currentToolCalls.has(toolCallId)) {
       this.currentToolCalls.set(toolCallId, 'in_progress')
+      if (isBashTool(toolName) && !this.bashToolCallIds.has(toolCallId)) {
+        this.emitBashToolCall({
+          sessionUpdate: 'tool_call_update',
+          toolCallId,
+          toolName,
+          args,
+          status: 'in_progress',
+          locations: toToolCallLocations(toolName, args, this.cwd)
+        })
+      }
       return true
     }
 
@@ -2141,8 +2269,7 @@ export class PiAcpSession {
         toolName,
         args,
         status: 'in_progress',
-        locations,
-        includeTerminal: true
+        locations
       })
       return true
     }
@@ -2172,6 +2299,7 @@ export class PiAcpSession {
     this.bashToolCallIds.delete(toolCallId)
     this.subagentToolCallIds.delete(toolCallId)
     this.bashOutputSnapshots.delete(toolCallId)
+    this.v2TerminalCommands.delete(toolCallId)
     this.genericBashEmittedMeasure.delete(toolCallId)
     this.genericBashSnapshots.delete(toolCallId)
   }
@@ -2182,10 +2310,18 @@ export class PiAcpSession {
       // only exist in a snapshot coalescing suppressed.
       const snapshot = this.genericBashSnapshots.get(toolCallId)
       const content = snapshot === undefined ? [] : bashOrderedContent(snapshot)
+      const isBash = this.bashToolCallIds.has(toolCallId)
+      if (isBash && this.supportsDisplayTerminals) {
+        this.emit({
+          sessionUpdate: 'terminal_update',
+          terminalId: toolCallId,
+          exitStatus: {}
+        })
+      }
       this.emitToolCallDelta(toolCallId, {
         status: 'failed',
         ...(content.length ? { content } : {}),
-        ...(this.bashToolCallIds.has(toolCallId) && this.supportsTerminalOutputMeta
+        ...(isBash && !this.supportsDisplayTerminals && this.supportsTerminalOutputMeta
           ? { _meta: bashTerminalExitMeta(toolCallId, 1) }
           : {})
       })
@@ -2198,6 +2334,7 @@ export class PiAcpSession {
     this.bashToolCallIds.clear()
     this.subagentToolCallIds.clear()
     this.bashOutputSnapshots.clear()
+    this.v2TerminalCommands.clear()
     this.genericBashEmittedMeasure.clear()
     this.genericBashSnapshots.clear()
   }
@@ -2519,7 +2656,11 @@ export class PiAcpSession {
   }
 
   isUnavailable(): boolean {
-    return this.disposed || this.procTermination !== null
+    return (
+      this.disposed ||
+      this.procTermination !== null ||
+      Boolean((this.proc as { isDisposed?: () => boolean }).isDisposed?.())
+    )
   }
 
   private isClosing(): boolean {
@@ -2860,8 +3001,7 @@ export class PiAcpSession {
                 args: rawInput,
                 status,
                 locations,
-                clearLocations,
-                includeTerminal: !existingStatus
+                clearLocations
               })
             } else {
               // A first card emits `tool_call`; later deltas keep rawInput
@@ -2951,8 +3091,8 @@ export class PiAcpSession {
         const activeTurn = this.pendingTurn
 
         if (this.piBusyOutOfBand || this.turnOwnsPiRun(activeTurn) || this.activeAdapterPromptTurns > 0) {
-          const deliveries = this.emitCustomMessageBlocks(blocks)
-          this.publishedCustomMessagesDuringLoad?.push({ ...pendingMessage, deliveries })
+          const { deliveries, updates } = this.emitCustomMessageBlocks(blocks)
+          this.publishedCustomMessagesDuringLoad?.push({ ...pendingMessage, deliveries, updates })
         } else {
           this.pendingCustomMessages.push(pendingMessage)
         }
@@ -2979,8 +3119,7 @@ export class PiAcpSession {
             args,
             status: 'in_progress',
             locations,
-            clearLocations: locations === undefined,
-            includeTerminal: !existingStatus
+            clearLocations: locations === undefined
           })
           break
         }
@@ -3116,6 +3255,15 @@ export class PiAcpSession {
           }
         } else if (orderedContent.length) {
           content = orderedContent
+        }
+
+        const isSubagentTool = this.subagentToolCallIds.has(toolCallId) || stringProp(ev, 'toolName') === 'subagent'
+        if (isSubagentTool && this.supportsSubagentUpdates && !isError && this.turnOwnsPiRun(this.pendingTurn)) {
+          const subagentSessionId = subagentResultSessionId(result)
+          if (subagentSessionId && this.announcedSubagentIds.has(subagentSessionId)) {
+            const sessionRef: ToolCallContent = { type: 'session', sessionId: subagentSessionId }
+            content = content ? [...content, sessionRef] : [sessionRef]
+          }
         }
 
         this.emitToolCallDelta(toolCallId, {
@@ -3507,6 +3655,7 @@ export class PiAcpSession {
     const seen = new Set<string>()
     for (const child of collectSubagentChildren(snapshot.runs)) {
       seen.add(child.id)
+      this.announcedSubagentIds.add(child.id)
       this.emit(subagentUpdateFor(child, snapshot.omitted))
       if (!this.subagentMessaged.has(child.id)) {
         this.subagentMessaged.add(child.id)

@@ -29,7 +29,7 @@ import {
   type StopReason,
   type Usage
 } from '@agentclientprotocol/sdk/unstable'
-import type { AcpClient } from './client.js'
+import type { AcpClient, AcpSessionNotification, AcpSessionUpdate } from './client.js'
 import { getAuthMethods } from './auth.js'
 import type { PiAcpSession } from './session.js'
 import { builtinAvailableCommands, runBuiltinCommand } from './builtin-commands.js'
@@ -46,7 +46,7 @@ import {
 } from './session-config.js'
 import { SessionStore, SessionTombstonedError } from './session-store.js'
 import { SessionRepository } from './session-repository.js'
-import { PiRpcRequestTimeoutError } from '../pi-rpc/process.js'
+import { PiRpcClosedError, PiRpcRequestTimeoutError } from '../pi-rpc/process.js'
 import { piRecord } from '../pi-rpc/protocol.js'
 import { isThinkingLevel, type ThinkingLevel } from './thinking-levels.js'
 import { promptToPiMessage } from './translate/prompt.js'
@@ -204,6 +204,9 @@ export class PiAcpAgent {
   // terminal rendering; clients without it get standard text/image content. Defaults are strict (off) so nothing
   // non-standard leaks before initialization.
   private supportsTerminalOutputMeta = false
+  // ACP v2 native display-only terminals (`terminal_update` / `terminal_output_chunk`),
+  // configured at construction only for v2 connections.
+  private readonly supportsDisplayTerminals: boolean
   private supportsElicitationForm = false
   // Negotiated at initialize: the unstable `subagents` capability gates ACP
   // child-session announcements for pi-subagents activity.
@@ -232,9 +235,14 @@ export class PiAcpAgent {
     await this.sessions.disposeAllAndWait(timeoutMs)
   }
 
-  constructor(conn: AcpClient, store: SessionStore = new SessionStore()) {
+  constructor(
+    conn: AcpClient,
+    store: SessionStore = new SessionStore(),
+    opts?: { supportsDisplayTerminals?: boolean }
+  ) {
     this.conn = conn
     this.store = store
+    this.supportsDisplayTerminals = opts?.supportsDisplayTerminals ?? false
     this.repository = new SessionRepository(store)
     this.sessions = new SessionManager(store)
   }
@@ -411,7 +419,15 @@ export class PiAcpAgent {
   ): Promise<T> {
     // Defer operation startup by one microtask so registration is complete
     // before restore or adapter-side command execution reaches an async boundary.
-    const result = Promise.resolve().then(operation)
+    return this.trackPromise(map, sessionId, Promise.resolve().then(operation), opts)
+  }
+
+  private trackPromise<T>(
+    map: Map<string, Set<Promise<void>>>,
+    sessionId: string,
+    result: Promise<T>,
+    opts: { cleanupEpoch: boolean; chainedRemoval: boolean }
+  ): Promise<T> {
     const tracked = result.then(
       () => undefined,
       () => undefined
@@ -438,8 +454,8 @@ export class PiAcpAgent {
     return this.track(this.activePrompts, sessionId, operation, { cleanupEpoch: true, chainedRemoval: false })
   }
 
-  private trackLoad<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
-    return this.track(this.activeLoads, sessionId, operation, { cleanupEpoch: true, chainedRemoval: true })
+  private trackLoadPromise<T>(sessionId: string, result: Promise<T>): Promise<T> {
+    return this.trackPromise(this.activeLoads, sessionId, result, { cleanupEpoch: true, chainedRemoval: true })
   }
 
   /** Tracks a whole resume operation from synchronous admission so close/delete drain it before their final sweep. */
@@ -807,6 +823,7 @@ export class PiAcpAgent {
       conn: this.conn,
       proc,
       supportsTerminalOutputMeta: this.supportsTerminalOutputMeta,
+      supportsDisplayTerminals: this.supportsDisplayTerminals,
       supportsSubagentUpdates: this.supportsSubagentUpdates,
       supportsCompactionUpdates: this.supportsCompactionUpdates,
       supportsNotices: this.supportsNotices,
@@ -948,7 +965,7 @@ export class PiAcpAgent {
     }
   }
 
-  async newSession(params: NewSessionRequest) {
+  async newSession(params: NewSessionRequest, opts?: { onAvailableCommands?: (commands: AvailableCommand[]) => void }) {
     assertValidSessionCwd(params.cwd)
     assertNoMcpServers(params.mcpServers)
     const additionalDirectories = normalizeAdditionalDirectories(params.cwd, params.additionalDirectories)
@@ -958,6 +975,7 @@ export class PiAcpAgent {
       conn: this.conn,
       piCommand: process.env.PI_ACP_PI_COMMAND,
       supportsTerminalOutputMeta: this.supportsTerminalOutputMeta,
+      supportsDisplayTerminals: this.supportsDisplayTerminals,
       supportsSubagentUpdates: this.supportsSubagentUpdates,
       supportsCompactionUpdates: this.supportsCompactionUpdates,
       supportsNotices: this.supportsNotices,
@@ -996,6 +1014,10 @@ export class PiAcpAgent {
         availableModels
       })
       session.seedSessionConfiguration(configOptions)
+
+      if (opts?.onAvailableCommands) {
+        opts.onAvailableCommands(await this.resolveAvailableCommands(session, { throwIfUnavailable: true }))
+      }
     } catch (error) {
       await this.cleanupFailedNewSession(session.sessionId)
       throw error
@@ -1008,8 +1030,9 @@ export class PiAcpAgent {
     }
 
     // Advertise slash commands (ACP: available_commands_update) after the
-    // session/new response has been delivered.
-    this.advertiseCommandsSoon(session)
+    // session/new response has been delivered (skipped on v2, which returns
+    // initial commands directly in the response).
+    this.advertiseCommandsSoon(session, { skipCommands: Boolean(opts?.onAvailableCommands) })
 
     return response
   }
@@ -1325,10 +1348,12 @@ export class PiAcpAgent {
   private async sendLoadUpdate(
     session: PiAcpSession,
     generation: number,
-    update: Parameters<AcpClient['sessionUpdate']>[0]
+    update: AcpSessionNotification
   ): Promise<void> {
     this.assertLoadActive(session.sessionId, generation)
-    await session.sendSessionUpdate(update)
+    await session.sendSessionUpdate(update, {
+      isStale: () => this.loadGenerations.get(session.sessionId) !== generation
+    })
     this.assertLoadActive(session.sessionId, generation)
   }
 
@@ -1336,13 +1361,29 @@ export class PiAcpAgent {
     params: LoadSessionRequest,
     opts?: {
       /**
-       * Internal (v2 replay): invoked once this load has passed validation,
-       * superseded any previous load through its replacement teardown, and is
-       * about to replay its own history — the moment the previous load's
-       * buffered replay state must be dropped (see
-       * V2ClientConnection.supersedeReplayBuffers).
+       * Internal (v2 replay): opens a replay window synchronously once
+       * validation commits — covering teardown, restore, replay, config, and
+       * finalization while `activeLoads` is held.
        */
-      onSupersedingReplay?: () => void
+      runReplayWindow?: <T>(
+        body: (
+          finalize: (assertActive?: () => void) => Promise<void>,
+          discardEngineUpdates: () => void,
+          acceptLiveSource: (sourceSeq: number) => void
+        ) => Promise<T>
+      ) => Promise<T>
+      /**
+       * Internal (v2 replay): drop matching buffered live custom-message
+       * updates so the retained `replay:<entryId>` entry can be emitted before
+       * `replay_complete`.
+       */
+      consumeBufferedLiveUpdates?: (updates: readonly AcpSessionUpdate[]) => boolean
+      /**
+       * Internal (v2 setup): resolves the session's initial command list for
+       * the setup response and suppresses the duplicate immediate
+       * `available_commands_update` notification.
+       */
+      onAvailableCommands?: (commands: AvailableCommand[]) => void
     }
   ): Promise<LoadSessionResponse> {
     assertValidSessionCwd(params.cwd)
@@ -1409,78 +1450,104 @@ export class PiAcpAgent {
     const generation = this.bumpLoadGeneration(params.sessionId)
     this.validLoadArrivals.set(params.sessionId, arrival)
 
-    return this.trackLoad(params.sessionId, async () => {
-      this.assertLoadActive(params.sessionId, generation)
-
-      // A load owns its replacement teardown without publishing it as a public
-      // close. A later session/close can therefore invalidate and await this
-      // whole operation instead of coalescing with only the teardown.
-      const existing = this.sessions.maybeGet(params.sessionId)
-      if (existing || this.restoringSessions.has(params.sessionId) || this.activePrompts.has(params.sessionId)) {
-        await this.closeSessionResources(params.sessionId)
+    const runLoad = (
+      finalizeReplay?: (assertActive?: () => void) => Promise<void>,
+      discardEngineUpdates?: () => void,
+      acceptLiveSource?: (sourceSeq: number) => void
+    ): Promise<LoadSessionResponse> =>
+      // Defer the async body by one microtask so activeLoads registration
+      // completes before any async boundary, while runReplayWindow itself
+      // opens synchronously right after bumpLoadGeneration above.
+      Promise.resolve().then(async () => {
         this.assertLoadActive(params.sessionId, generation)
-      }
 
-      const session = await this.restoreSession(params.sessionId, {
-        cwd,
-        additionalDirectories,
-        loadOwned: true
-      })
-      try {
-        this.assertLoadActive(params.sessionId, generation)
-        const proc = session.proc
+        // A load owns its replacement teardown without publishing it as a public
+        // close. A later session/close can therefore invalidate and await this
+        // whole operation instead of coalescing with only the teardown.
+        const existing = this.sessions.maybeGet(params.sessionId)
+        if (existing || this.restoringSessions.has(params.sessionId) || this.activePrompts.has(params.sessionId)) {
+          await this.closeSessionResources(params.sessionId)
+          this.assertLoadActive(params.sessionId, generation)
+          discardEngineUpdates?.()
+        }
 
-        opts?.onSupersedingReplay?.()
-
-        await replaySessionHistory({
-          session,
+        const session = await this.restoreSession(params.sessionId, {
           cwd,
-          supportsTerminalOutputMeta: this.supportsTerminalOutputMeta,
-          assertActive: () => this.assertLoadActive(params.sessionId, generation),
-          sendUpdate: update => this.sendLoadUpdate(session, generation, update)
+          additionalDirectories,
+          loadOwned: true
         })
+        try {
+          this.assertLoadActive(params.sessionId, generation)
+          acceptLiveSource?.(session.sourceSeq)
+          const proc = session.proc
 
-        const configOptions = await getSessionConfiguration(proc)
-        this.assertLoadActive(params.sessionId, generation)
-        session.seedSessionConfiguration(configOptions)
+          await replaySessionHistory({
+            session,
+            cwd,
+            supportsTerminalOutputMeta: this.supportsTerminalOutputMeta,
+            supportsDisplayTerminals: this.supportsDisplayTerminals,
+            assertActive: () => this.assertLoadActive(params.sessionId, generation),
+            sendUpdate: update => this.sendLoadUpdate(session, generation, update),
+            consumeBufferedLiveUpdates: opts?.consumeBufferedLiveUpdates
+          })
 
-        const response = {
-          configOptions,
-          _meta: {
-            piAcp: {
-              startupInfo: null
+          const configOptions = await getSessionConfiguration(proc)
+          this.assertLoadActive(params.sessionId, generation)
+          session.seedSessionConfiguration(configOptions)
+
+          if (opts?.onAvailableCommands) {
+            const availableCommands = await this.resolveAvailableCommands(session, { throwIfUnavailable: true })
+            this.assertLoadActive(params.sessionId, generation)
+            opts.onAvailableCommands(availableCommands)
+          }
+
+          if (finalizeReplay) {
+            await finalizeReplay(() => this.assertLoadActive(params.sessionId, generation))
+          }
+
+          const response = {
+            configOptions,
+            _meta: {
+              piAcp: {
+                startupInfo: null
+              }
             }
           }
-        }
 
-        // Advertise slash commands after the response so the client knows the session exists.
-        this.advertiseCommandsSoon(session)
+          // Advertise slash commands after the response so the client knows the session exists.
+          this.advertiseCommandsSoon(session, { skipCommands: Boolean(opts?.onAvailableCommands) })
 
-        return response
-      } catch (error) {
-        // Any post-restore load failure (get_entries, malformed snapshot, replay
-        // delivery, configuration, or generation cancellation) must not leave
-        // this load's freshly restored session and pi subprocess installed.
-        // Only the exact instance this load produced is evicted/disposed — a
-        // replacement registered by a newer load is never touched — and the
-        // durable session file/store entry is retained so the session remains
-        // loadable. A superseded load also cleans up nothing here: the newer
-        // load's teardown owns the session, and evicting it would kill the
-        // winner's fresh child.
-        if (
-          !this.supersededByValidLoad(params.sessionId, arrival) &&
-          !this.sessions.evictIfCurrent(params.sessionId, session)
-        ) {
-          // A newer load already registered its own session under this id; this
-          // one still has to be retired through the replacement barrier.
-          this.sessions.retire(session)
+          return response
+        } catch (error) {
+          // Any post-restore load failure (get_entries, malformed snapshot, replay
+          // delivery, configuration, or generation cancellation) must not leave
+          // this load's freshly restored session and pi subprocess installed.
+          // Only the exact instance this load produced is evicted/disposed — a
+          // replacement registered by a newer load is never touched — and the
+          // durable session file/store entry is retained so the session remains
+          // loadable. A superseded load also cleans up nothing here: the newer
+          // load's teardown owns the session, and evicting it would kill the
+          // winner's fresh child.
+          if (
+            !this.supersededByValidLoad(params.sessionId, arrival) &&
+            !this.sessions.evictIfCurrent(params.sessionId, session)
+          ) {
+            // A newer load already registered its own session under this id; this
+            // one still has to be retired through the replacement barrier.
+            this.sessions.retire(session)
+          }
+          throw error
         }
-        throw error
-      }
-    })
+      })
+
+    const load = opts?.runReplayWindow ? opts.runReplayWindow(runLoad) : runLoad()
+    return this.trackLoadPromise(params.sessionId, load)
   }
 
-  async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+  async resumeSession(
+    params: ResumeSessionRequest,
+    opts?: { onAvailableCommands?: (commands: AvailableCommand[]) => void }
+  ): Promise<ResumeSessionResponse> {
     assertValidSessionCwd(params.cwd)
     assertNoMcpServers(params.mcpServers)
     const additionalDirectories = normalizeAdditionalDirectories(params.cwd, params.additionalDirectories)
@@ -1507,11 +1574,29 @@ export class PiAcpAgent {
         loadArrivalBaseline
       })
 
-      // Unlike session/load, resume MUST NOT replay conversation history.
-      const configOptions = await getSessionConfiguration(session.proc)
-      session.seedSessionConfiguration(configOptions)
+      let configOptions: Awaited<ReturnType<typeof getSessionConfiguration>>
+      try {
+        // Unlike session/load, resume MUST NOT replay conversation history.
+        configOptions = await getSessionConfiguration(session.proc)
+        session.seedSessionConfiguration(configOptions)
 
-      this.advertiseCommandsSoon(session)
+        if (opts?.onAvailableCommands) {
+          const availableCommands = await this.resolveAvailableCommands(session, { throwIfUnavailable: true })
+          this.assertNotDeleting(params.sessionId)
+          if (this.closingSessions.has(params.sessionId)) {
+            throw RequestError.requestCancelled({}, `session is being closed: ${params.sessionId}`)
+          }
+          opts.onAvailableCommands(availableCommands)
+        }
+      } catch (error) {
+        if (session.isUnavailable()) {
+          session.dispose({ expected: false })
+          this.sessions.evictIfCurrent(params.sessionId, session)
+        }
+        throw error
+      }
+
+      this.advertiseCommandsSoon(session, { skipCommands: Boolean(opts?.onAvailableCommands) })
 
       return {
         configOptions,
@@ -1735,26 +1820,42 @@ export class PiAcpAgent {
    * response has been delivered. Some clients ignore notifications for a
    * sessionId they have not yet confirmed.
    */
-  private advertiseCommandsSoon(session: PiAcpSession): void {
+  private advertiseCommandsSoon(session: PiAcpSession, opts?: { skipCommands?: boolean }): void {
     this.scheduleDeferred(() => {
-      void this.advertiseCommands(session)
+      if (!opts?.skipCommands) void this.advertiseCommands(session)
       void session.publishUsageAndGet({
         isStale: () => this.sessions.maybeGet(session.sessionId) !== session
       })
     })
   }
 
-  private async advertiseCommands(session: PiAcpSession): Promise<void> {
-    if (this.sessions.maybeGet(session.sessionId) !== session) return
-
-    let availableCommands: AvailableCommand[]
+  private async resolveAvailableCommands(
+    session: PiAcpSession,
+    opts?: { throwIfUnavailable?: boolean }
+  ): Promise<AvailableCommand[]> {
     try {
       const pi = await session.proc.getCommands()
       const commands = toAvailableCommandsFromPiGetCommands(pi)
-      availableCommands = mergeCommands(builtinAvailableCommands(), commands)
-    } catch {
-      availableCommands = builtinAvailableCommands()
+      return mergeCommands(builtinAvailableCommands(), commands)
+    } catch (error) {
+      if (
+        opts?.throwIfUnavailable &&
+        (error instanceof PiRpcRequestTimeoutError ||
+          error instanceof PiRpcClosedError ||
+          session.isUnavailable() ||
+          this.closingSessions.has(session.sessionId) ||
+          this.deletingSessions.has(session.sessionId))
+      ) {
+        throw toRequestError(error)
+      }
+      return builtinAvailableCommands()
     }
+  }
+
+  private async advertiseCommands(session: PiAcpSession): Promise<void> {
+    if (this.sessions.maybeGet(session.sessionId) !== session) return
+
+    const availableCommands = await this.resolveAvailableCommands(session)
 
     if (this.sessions.maybeGet(session.sessionId) !== session) return
     try {
