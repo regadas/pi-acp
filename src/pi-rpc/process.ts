@@ -621,6 +621,17 @@ export class PiRpcProcess {
     return [...this.pending.values()].some(entry => !entry.admission)
   }
 
+  /** Whether disposal has been requested or the child has already terminated. */
+  isDisposed(): boolean {
+    return this.disposeRequested || this.termination !== null
+  }
+
+  /** Whether disposal/termination was an unexpected fault quarantine rather than adapter-driven teardown. */
+  isUnexpectedlyDisposed(): boolean {
+    if (this.termination) return !this.termination.expected
+    return this.disposeRequested && !this.disposeIsExpected
+  }
+
   /**
    * Resolves once the child has actually terminated (immediately if it
    * already has). Final adapter shutdown awaits this so the SIGTERM ->

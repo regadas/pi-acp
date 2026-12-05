@@ -1,6 +1,6 @@
-import type { SessionConfigOption, SessionNotification } from '@agentclientprotocol/sdk/unstable'
+import type { SessionConfigOption } from '@agentclientprotocol/sdk/unstable'
 import { ndJsonStream, type Stream } from '@agentclientprotocol/sdk/unstable'
-import type { AcpClient } from '../../src/acp/client.js'
+import type { AcpClient, AcpSessionNotification } from '../../src/acp/client.js'
 import type { PiRpcEvent, PiRpcTermination } from '../../src/pi-rpc/process.js'
 
 /** A connected in-memory wire pair: bytes written to one side arrive at the other, in order. */
@@ -13,7 +13,7 @@ export function acpStreamPair(): [Stream, Stream] {
   ]
 }
 
-export type SessionUpdateMsg = SessionNotification
+export type SessionUpdateMsg = AcpSessionNotification
 
 export type ConfigSyncRecord = {
   seeds: SessionConfigOption[][]
@@ -205,6 +205,14 @@ export class FakePiRpcProcess {
     return this.pending.size > 0
   }
 
+  isDisposed(): boolean {
+    return this.disposed || this.terminated
+  }
+
+  isUnexpectedlyDisposed(): boolean {
+    return this.disposed && this.disposeOptions[0]?.expected === false
+  }
+
   /**
    * Model an RPC that stays outstanding until `settlement` settles. Only
    * `dispose()` can reject it early, exactly like the real channel.
@@ -301,6 +309,10 @@ export class FakePiRpcProcess {
   async getEntries(beforeResponseResolve?: () => void): Promise<any> {
     beforeResponseResolve?.()
     return this.entrySnapshot
+  }
+
+  async getCommands(): Promise<unknown> {
+    return { commands: [] }
   }
 }
 
