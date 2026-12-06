@@ -1,5 +1,6 @@
 import { RequestError } from '@agentclientprotocol/sdk/unstable'
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
+import { SYSTEM_PROMPT_CAPABILITY } from '../system-prompt.js'
 import type { AcpSessionUpdate } from '../client.js'
 import type {
   AvailableCommand,
@@ -225,6 +226,7 @@ export function toV2InitializeResponse(response: InitializeResponse): v2.Initial
         prompt: { image: {}, embeddedContext: {} },
         delete: {},
         additionalDirectories: {},
+        systemPrompt: SYSTEM_PROMPT_CAPABILITY,
         title: {},
         status: {}
       }
@@ -239,6 +241,7 @@ export function v1NewSessionRequest(params: v2.NewSessionRequest): NewSessionReq
     // v1 requires the list; v2 treats an omitted one as empty. Non-empty
     // lists are rejected by the engine before any side effect.
     mcpServers: (params.mcpServers ?? []) as NewSessionRequest['mcpServers'],
+    ...(params.systemPrompt != null ? { systemPrompt: params.systemPrompt as NewSessionRequest['systemPrompt'] } : {}),
     ...(params._meta != null ? { _meta: params._meta } : {})
   }
 }
@@ -269,6 +272,7 @@ export function v1RestoreSessionRequest(
     cwd: params.cwd,
     ...(params.additionalDirectories != null ? { additionalDirectories: params.additionalDirectories } : {}),
     mcpServers: (params.mcpServers ?? []) as LoadSessionRequest['mcpServers'],
+    ...(params.systemPrompt != null ? { systemPrompt: params.systemPrompt as LoadSessionRequest['systemPrompt'] } : {}),
     ...(params._meta != null ? { _meta: params._meta } : {})
   }
   if (params.replayFrom == null) return { method: 'resume', request }

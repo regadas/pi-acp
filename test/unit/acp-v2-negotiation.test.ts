@@ -63,6 +63,7 @@ test('router: a v2 initialize selects the v2 chain and its method set only', asy
       prompt: { image: {}, embeddedContext: {} },
       delete: {},
       additionalDirectories: {},
+      systemPrompt: { mode: { override: {} } },
       title: {},
       status: {}
     }
@@ -119,6 +120,7 @@ test('router: a client asking for version 1 gets the unchanged v1 chain', async 
       close: {},
       delete: {},
       additionalDirectories: {},
+      systemPrompt: { mode: { override: {} } },
       title: {},
       status: {}
     }

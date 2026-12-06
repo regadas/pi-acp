@@ -16,6 +16,13 @@ import {
   parseWorkspaceRootsEnv,
   readWorkspaceInstructions
 } from './workspace-instructions.js'
+import {
+  CLIENT_SYSTEM_PROMPT_ENV,
+  CLIENT_SYSTEM_PROMPT_SECTION,
+  isClientSystemPrompt,
+  parseClientSystemPromptEnv,
+  type ClientSystemPrompt
+} from './client-system-prompt.js'
 
 // Public Pi extension surface only; Pi is supplied by the user's installation.
 type Context = {
@@ -86,6 +93,7 @@ type Pi = {
 
 const REGISTRY = Symbol.for('@agegr/pi-web/session-liveness/v1')
 const WORKSPACE_ROOTS_REGISTRY = Symbol.for('@regadas/pi-acp/workspace-roots/v1')
+const CLIENT_SYSTEM_PROMPT_REGISTRY = Symbol.for('@regadas/pi-acp/client-system-prompt/v1')
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
 const canonicalUuid = new RegExp(`^${UUID}$`)
 type SnapshotNode = { id?: unknown; kind?: unknown; state?: unknown; children?: SnapshotNode[] }
@@ -261,6 +269,16 @@ export default function acpExtension(pi: Pi): void {
   // Consume the bridge env: pi's tool descendants (bash, subagents, ...) must
   // not inherit adapter session configuration.
   delete process.env[WORKSPACE_ROOTS_ENV]
+  const rawClientSystemPrompt = process.env[CLIENT_SYSTEM_PROMPT_ENV]
+  const cachedClientSystemPrompt: unknown = globals[CLIENT_SYSTEM_PROMPT_REGISTRY]
+  const clientSystemPrompt: ClientSystemPrompt | undefined =
+    rawClientSystemPrompt !== undefined
+      ? parseClientSystemPromptEnv(rawClientSystemPrompt)
+      : isClientSystemPrompt(cachedClientSystemPrompt)
+        ? cachedClientSystemPrompt
+        : undefined
+  globals[CLIENT_SYSTEM_PROMPT_REGISTRY] = clientSystemPrompt
+  delete process.env[CLIENT_SYSTEM_PROMPT_ENV]
   let cancelling = false
   let admission: { id: string } | undefined
   let expectedInput: { text: string; hasImages: boolean } | undefined
@@ -938,13 +956,29 @@ export default function acpExtension(pi: Pi): void {
           ? { text: event.prompt, hasImages: Array.isArray(event.images) && event.images.length > 0 }
           : undefined
     }
-    // One replaceable prompt section per run: never append (duplicates across
-    // turns) and never return systemPrompt (that replaces the whole prompt).
     const sections = event.systemPromptOptions?.sections
-    if (!sections) return
-    const section = buildWorkspaceInstructionsSection(readWorkspaceInstructions(workspaceRoots))
-    if (section) sections[WORKSPACE_INSTRUCTIONS_SECTION] = section
-    else delete sections[WORKSPACE_INSTRUCTIONS_SECTION]
+    const workspaceSection = buildWorkspaceInstructionsSection(readWorkspaceInstructions(workspaceRoots))
+    if (sections) {
+      if (workspaceSection) sections[WORKSPACE_INSTRUCTIONS_SECTION] = workspaceSection
+      else delete sections[WORKSPACE_INSTRUCTIONS_SECTION]
+      if (clientSystemPrompt?.mode === 'append') {
+        sections[CLIENT_SYSTEM_PROMPT_SECTION] = clientSystemPrompt.text
+      } else {
+        delete sections[CLIENT_SYSTEM_PROMPT_SECTION]
+      }
+    }
+    if (!clientSystemPrompt) return
+    if (clientSystemPrompt.mode === 'append') {
+      if (sections) return
+      return {
+        systemPrompt: event.systemPrompt
+          ? `${event.systemPrompt}\n\n${clientSystemPrompt.text}`
+          : clientSystemPrompt.text
+      }
+    }
+    return {
+      systemPrompt: workspaceSection ? `${clientSystemPrompt.text}\n\n${workspaceSection}` : clientSystemPrompt.text
+    }
   })
   const recordWorkflowChild = (childId: unknown, parentId: unknown) => {
     // Cancellation still records lineage: a child spawned while cancelling must remain controllable.

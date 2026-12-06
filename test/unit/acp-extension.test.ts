@@ -7,11 +7,13 @@ import { join } from 'node:path'
 import acpExtension from '../../src/pi-rpc/acp-extension.js'
 import { decodeTitleWidget, TITLE_WIDGET } from '../../src/acp/session-title.js'
 import { WORKSPACE_INSTRUCTIONS_SECTION, WORKSPACE_ROOTS_ENV } from '../../src/pi-rpc/workspace-instructions.js'
+import { CLIENT_SYSTEM_PROMPT_ENV, CLIENT_SYSTEM_PROMPT_SECTION } from '../../src/pi-rpc/client-system-prompt.js'
 
 const key = Symbol.for('@agegr/pi-web/session-liveness/v1')
 // Process-global cache of the adapter's workspace-root bridge config; mirrors
 // the production registry symbol so tests can reset harness state.
 const WORKSPACE_ROOTS_REGISTRY = Symbol.for('@regadas/pi-acp/workspace-roots/v1')
+const CLIENT_SYSTEM_PROMPT_REGISTRY = Symbol.for('@regadas/pi-acp/client-system-prompt/v1')
 const globals = globalThis as Record<symbol, any>
 
 function harness(options: { entries?: unknown[] } = {}) {
@@ -3682,6 +3684,90 @@ test('workspace roots survive an extension factory reload with the scrubbed env'
     hook(second)?.includes('reload-stable guidance'),
     'a factory reload must not lose the process-start workspace roots'
   )
+})
+
+test('before_agent_start: client systemPrompt append uses dedicated section, scrubs env, and survives reload', t => {
+  const registryGlobals = globalThis as Record<symbol, unknown>
+  delete registryGlobals[WORKSPACE_ROOTS_REGISTRY]
+  delete registryGlobals[CLIENT_SYSTEM_PROMPT_REGISTRY]
+  const previousPrompt = process.env[CLIENT_SYSTEM_PROMPT_ENV]
+  process.env[CLIENT_SYSTEM_PROMPT_ENV] = JSON.stringify({ mode: 'append', text: 'Follow strict review style.' })
+  t.after(() => {
+    delete registryGlobals[CLIENT_SYSTEM_PROMPT_REGISTRY]
+    if (previousPrompt === undefined) delete process.env[CLIENT_SYSTEM_PROMPT_ENV]
+    else process.env[CLIENT_SYSTEM_PROMPT_ENV] = previousPrompt
+  })
+
+  const first = harness()
+  t.after(() => first.emit('session_shutdown'))
+  assert.equal(process.env[CLIENT_SYSTEM_PROMPT_ENV], undefined, 'bridge env must be scrubbed immediately')
+
+  const options = { sections: {} as Record<string, string> }
+  const res = first.emit('before_agent_start', {
+    prompt: 'hello',
+    systemPrompt: 'Pi default',
+    systemPromptOptions: options
+  })
+  assert.equal(res?.systemPrompt, undefined, 'append with sections keeps Pi native prompt & caching intact')
+  assert.equal(options.sections[CLIENT_SYSTEM_PROMPT_SECTION], 'Follow strict review style.')
+
+  // Fallback when systemPromptOptions.sections is absent.
+  const fallback = first.emit('before_agent_start', { prompt: 'hello', systemPrompt: 'Pi default' })
+  assert.equal(fallback?.systemPrompt, 'Pi default\n\nFollow strict review style.')
+  const fallbackEmpty = first.emit('before_agent_start', { prompt: 'hello' })
+  assert.equal(fallbackEmpty?.systemPrompt, 'Follow strict review style.')
+
+  // Factory reload with scrubbed env retains clientSystemPrompt.
+  const reloaded = harness()
+  t.after(() => reloaded.emit('session_shutdown'))
+  const reloadOptions = { sections: {} as Record<string, string> }
+  reloaded.emit('before_agent_start', { prompt: 'after reload', systemPromptOptions: reloadOptions })
+  assert.equal(reloadOptions.sections[CLIENT_SYSTEM_PROMPT_SECTION], 'Follow strict review style.')
+})
+
+test('before_agent_start: client systemPrompt override replaces default prompt and preserves workspace instructions', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-acp-sp-override-'))
+  writeFileSync(join(root, 'AGENTS.md'), 'workspace root rules')
+
+  const registryGlobals = globalThis as Record<symbol, unknown>
+  delete registryGlobals[WORKSPACE_ROOTS_REGISTRY]
+  delete registryGlobals[CLIENT_SYSTEM_PROMPT_REGISTRY]
+  const previousRoots = process.env[WORKSPACE_ROOTS_ENV]
+  const previousPrompt = process.env[CLIENT_SYSTEM_PROMPT_ENV]
+  process.env[WORKSPACE_ROOTS_ENV] = JSON.stringify([root])
+  process.env[CLIENT_SYSTEM_PROMPT_ENV] = JSON.stringify({ mode: 'override', text: 'Custom system prompt.' })
+  t.after(() => {
+    delete registryGlobals[WORKSPACE_ROOTS_REGISTRY]
+    delete registryGlobals[CLIENT_SYSTEM_PROMPT_REGISTRY]
+    if (previousRoots === undefined) delete process.env[WORKSPACE_ROOTS_ENV]
+    else process.env[WORKSPACE_ROOTS_ENV] = previousRoots
+    if (previousPrompt === undefined) delete process.env[CLIENT_SYSTEM_PROMPT_ENV]
+    else process.env[CLIENT_SYSTEM_PROMPT_ENV] = previousPrompt
+  })
+
+  const h = harness()
+  t.after(() => h.emit('session_shutdown'))
+  const options = { sections: { [CLIENT_SYSTEM_PROMPT_SECTION]: 'stale' } as Record<string, string> }
+  const withWorkspace = h.emit('before_agent_start', {
+    prompt: 'hello',
+    systemPrompt: 'Pi default prompt that must be replaced',
+    systemPromptOptions: options
+  })
+  assert.equal(options.sections[CLIENT_SYSTEM_PROMPT_SECTION], undefined, 'override clears stale append section')
+  assert.ok(withWorkspace?.systemPrompt?.startsWith('Custom system prompt.\n\n'))
+  assert.ok(withWorkspace?.systemPrompt?.includes('workspace root rules'))
+  assert.ok(!withWorkspace?.systemPrompt?.includes('Pi default prompt'))
+
+  // Without workspace roots, override emits only the client prompt.
+  delete registryGlobals[WORKSPACE_ROOTS_REGISTRY]
+  process.env[WORKSPACE_ROOTS_ENV] = '[]'
+  const hNoWs = harness()
+  t.after(() => hNoWs.emit('session_shutdown'))
+  const withoutWorkspace = hNoWs.emit('before_agent_start', {
+    prompt: 'hello',
+    systemPrompt: 'Pi default prompt'
+  })
+  assert.equal(withoutWorkspace?.systemPrompt, 'Custom system prompt.')
 })
 
 test('titles: generates once per session at prompt time with the cheap model', async t => {

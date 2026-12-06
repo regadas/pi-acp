@@ -4,6 +4,7 @@ import type { AcpClient } from './client.js'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
+import type { ClientSystemPrompt } from '../pi-rpc/client-system-prompt.js'
 import { piRecord } from '../pi-rpc/protocol.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { SessionStore } from './session-store.js'
@@ -32,6 +33,8 @@ type SessionCreateParams = {
   supportsElicitationForm?: boolean
   /** Additional validated workspace roots (empty when none). */
   additionalDirectories?: readonly string[]
+  /** Request-scoped client system prompt for this session's child. */
+  systemPrompt?: ClientSystemPrompt
 }
 
 export class SessionManager {
@@ -150,6 +153,7 @@ export class SessionManager {
     sessionDirectory?: string
     piCommand?: string
     additionalDirectories?: readonly string[]
+    systemPrompt?: ClientSystemPrompt
   }): Promise<PiRpcProcess> {
     // Refuse before a child exists. A caller can reach this point long after
     // teardown began -- a restore parked on {@link waitForRetiredProcesses} is
@@ -348,7 +352,8 @@ export class SessionManager {
       cwd: params.cwd,
       sessionDirectory: resolveSessionDirectory(params.cwd).path,
       piCommand: params.piCommand,
-      ...(params.additionalDirectories?.length ? { additionalDirectories: params.additionalDirectories } : {})
+      ...(params.additionalDirectories?.length ? { additionalDirectories: params.additionalDirectories } : {}),
+      ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {})
     })
     this.assertNotDisposed(proc)
 
@@ -480,7 +485,8 @@ export class SessionManager {
       supportsBooleanConfigOptions: params.supportsBooleanConfigOptions,
       authMethods: params.authMethods,
       supportsElicitationForm: params.supportsElicitationForm,
-      additionalDirectories: params.additionalDirectories
+      additionalDirectories: params.additionalDirectories,
+      clientSystemPrompt: params.systemPrompt
     })
   }
 }

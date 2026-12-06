@@ -20,6 +20,7 @@ import {
   type PiRpcTermination
 } from '../pi-rpc/process.js'
 import { ACP_LIFECYCLE_WIDGET, decodeLifecycleWidget, type PiAssistantMessageEvent } from '../pi-rpc/protocol.js'
+import type { ClientSystemPrompt } from '../pi-rpc/client-system-prompt.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { terminationError, toRequestError } from './session-errors.js'
 import {
@@ -308,6 +309,8 @@ export class PiAcpSession {
   readonly cwd: string
   /** Additional workspace roots the child pi was configured with. */
   readonly additionalDirectories: readonly string[]
+  /** Request-scoped client system prompt the child pi was configured with. */
+  readonly clientSystemPrompt?: ClientSystemPrompt
 
   private activeAdapterPromptTurns = 0
   private customMessageSequence = 0
@@ -489,6 +492,8 @@ export class PiAcpSession {
     authMethods?: AuthMethod[]
     /** Additional validated workspace roots for this session's child. */
     additionalDirectories?: readonly string[]
+    /** Request-scoped client system prompt for this session's child. */
+    clientSystemPrompt?: ClientSystemPrompt
     /** Test seam: maximum wait for an observed out-of-band run to settle. */
     deferredAdmissionTimeoutMs?: number
     /** Test seam: output growth (native totalBytes, else escape-aware raw-text bytes) before a coalesced generic in_progress bash update is re-sent. */
@@ -497,6 +502,7 @@ export class PiAcpSession {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
     this.additionalDirectories = opts.additionalDirectories ?? []
+    this.clientSystemPrompt = opts.clientSystemPrompt
     this.proc = opts.proc
     this.conn = opts.conn
     this.supportsElicitationForm = opts.supportsElicitationForm ?? false

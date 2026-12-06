@@ -1739,29 +1739,42 @@ test('PiRpcProcess.spawn passes additional workspace roots to the child env only
     stub,
     '#!/usr/bin/env node\n' +
       `if (process.argv[2] === '--version') console.log('1.3.0');\n` +
-      `else require('node:fs').writeFileSync(${JSON.stringify(capture)}, process.env.PI_ACP_WORKSPACE_ROOTS ?? 'null');\n`
+      `else require('node:fs').writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ roots: process.env.PI_ACP_WORKSPACE_ROOTS ?? null, systemPrompt: process.env.PI_ACP_SYSTEM_PROMPT ?? null }));\n`
   )
   chmodSync(stub, 0o755)
 
-  // A poisoned parent environment must not leak into root-less children:
+  // A poisoned parent environment must not leak into unconfigured children:
   // the adapter's own env copy is the baseline the child starts from.
   const previousRoots = process.env.PI_ACP_WORKSPACE_ROOTS
+  const previousPrompt = process.env.PI_ACP_SYSTEM_PROMPT
   process.env.PI_ACP_WORKSPACE_ROOTS = JSON.stringify(['/inherited/outer-root'])
+  process.env.PI_ACP_SYSTEM_PROMPT = JSON.stringify({ mode: 'override', text: 'inherited' })
   try {
-    let proc = await PiRpcProcess.spawn({ cwd: dir, piCommand: stub, additionalDirectories: ['/ws/a', '/ws/b'] })
+    let proc = await PiRpcProcess.spawn({
+      cwd: dir,
+      piCommand: stub,
+      additionalDirectories: ['/ws/a', '/ws/b'],
+      systemPrompt: { mode: 'append', text: 'child prompt' }
+    })
     await proc.whenTerminated()
-    assert.deepEqual(JSON.parse(readFileSync(capture, 'utf8')), ['/ws/a', '/ws/b'])
+    const first = JSON.parse(readFileSync(capture, 'utf8')) as { roots: string | null; systemPrompt: string | null }
+    assert.deepEqual(JSON.parse(first.roots!), ['/ws/a', '/ws/b'])
+    assert.deepEqual(JSON.parse(first.systemPrompt!), { mode: 'append', text: 'child prompt' })
 
     proc = await PiRpcProcess.spawn({ cwd: dir, piCommand: stub })
     await proc.whenTerminated()
+    const second = JSON.parse(readFileSync(capture, 'utf8')) as { roots: string | null; systemPrompt: string | null }
+    assert.equal(second.roots, null, 'no roots must explicitly clear an inherited workspace-roots env value')
     assert.equal(
-      JSON.parse(readFileSync(capture, 'utf8')),
+      second.systemPrompt,
       null,
-      'no roots must explicitly clear an inherited workspace-roots env value'
+      'no systemPrompt must explicitly clear an inherited client-system-prompt env value'
     )
   } finally {
     if (previousRoots === undefined) delete process.env.PI_ACP_WORKSPACE_ROOTS
     else process.env.PI_ACP_WORKSPACE_ROOTS = previousRoots
+    if (previousPrompt === undefined) delete process.env.PI_ACP_SYSTEM_PROMPT
+    else process.env.PI_ACP_SYSTEM_PROMPT = previousPrompt
     rmSync(dir, { recursive: true, force: true })
   }
 })

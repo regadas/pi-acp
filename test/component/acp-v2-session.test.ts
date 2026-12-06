@@ -4650,3 +4650,123 @@ test('v2: failed set_config_option on a lazily-restored session emits no unsolic
     }
   }
 })
+
+test('v2 session/new and session/resume forward systemPrompt, reject invalid before teardown, and replace live child on change', async () => {
+  const sessionId = 'v2-system-prompt'
+  const sessionFile = join(mkdtempSync(join(tmpdir(), 'pi-acp-v2-sp-')), `${sessionId}.jsonl`)
+  writeFileSync(
+    sessionFile,
+    [
+      JSON.stringify({ type: 'session', id: sessionId, cwd: TEST_CWD }),
+      JSON.stringify({
+        type: 'message',
+        id: 'u1',
+        timestamp: '2026-10-16T00:00:00.000Z',
+        message: { role: 'user', content: 'hello' }
+      })
+    ].join('\n') + '\n'
+  )
+
+  const spawnCalls: Array<{ systemPrompt?: { mode: string; text: string } }> = []
+  const spawnedProcs: FakePiRpcProcess[] = []
+  const originalSpawn = PiRpcProcess.spawn
+  ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = async (params: {
+    systemPrompt?: { mode: string; text: string }
+  }) => {
+    spawnCalls.push(params)
+    const proc = new FakePiRpcProcess()
+    proc.terminateOnDispose = true
+    proc.state = {
+      sessionId,
+      sessionFile,
+      model: { provider: 'test', id: 'model' },
+      thinkingLevel: 'medium'
+    }
+    proc.entrySnapshot = {
+      entries: [
+        { id: 'u1', parentId: null, timestamp: '', type: 'message', message: { role: 'user', content: 'hello' } }
+      ],
+      leafId: 'u1'
+    }
+    spawnedProcs.push(proc)
+    return proc
+  }
+
+  const { conn, received } = connectV2()
+  try {
+    await withTimeout(
+      conn.agent.request(v2.methods.agent.initialize, {
+        protocolVersion: 2,
+        info: { name: 'pi-acp-v2-tests', version: '0.0.0' }
+      }),
+      'initialize'
+    )
+
+    const appendPrompt: v2.SystemPrompt = { mode: 'append', content: [{ type: 'text', text: 'Be terse.' }] }
+    const overridePrompt: v2.SystemPrompt = { mode: 'override', content: [{ type: 'text', text: 'Custom system.' }] }
+
+    // session/new forwards systemPrompt to the spawned child.
+    await withTimeout(
+      conn.agent.request(v2.methods.agent.session.new, { cwd: TEST_CWD, systemPrompt: appendPrompt }),
+      'v2 session/new'
+    )
+    assert.deepEqual(spawnCalls[0]?.systemPrompt, { mode: 'append', text: 'Be terse.' })
+
+    // session/resume with the same systemPrompt reuses the live child.
+    await withTimeout(
+      conn.agent.request(v2.methods.agent.session.resume, {
+        sessionId,
+        cwd: TEST_CWD,
+        systemPrompt: appendPrompt
+      }),
+      'v2 session/resume same'
+    )
+    assert.equal(spawnCalls.length, 1)
+    assert.equal(spawnedProcs[0]!.disposeCount, 0)
+
+    // Invalid systemPrompt rejects with -32602 without tearing down the live child.
+    await assert.rejects(
+      () =>
+        withTimeout(
+          conn.agent.request(v2.methods.agent.session.resume, {
+            sessionId,
+            cwd: TEST_CWD,
+            systemPrompt: { mode: 'unsupported', content: [{ type: 'text', text: 'nope' }] }
+          }),
+          'v2 session/resume invalid mode'
+        ),
+      (err: unknown) => (err as { code?: number }).code === -32602
+    )
+    assert.equal(spawnedProcs[0]!.disposeCount, 0, 'invalid systemPrompt must not tear down the live child')
+
+    // session/resume with a different systemPrompt replaces the live child.
+    await withTimeout(
+      conn.agent.request(v2.methods.agent.session.resume, {
+        sessionId,
+        cwd: TEST_CWD,
+        systemPrompt: overridePrompt
+      }),
+      'v2 session/resume changed'
+    )
+    assert.equal(spawnCalls.length, 2)
+    assert.equal(spawnedProcs[0]!.disposeCount, 1)
+    assert.deepEqual(spawnCalls[1]?.systemPrompt, { mode: 'override', text: 'Custom system.' })
+
+    // session/resume with replayFrom: start forwards systemPrompt to loadSession and completes replay.
+    await withTimeout(
+      conn.agent.request(v2.methods.agent.session.resume, {
+        sessionId,
+        cwd: TEST_CWD,
+        replayFrom: { type: 'start' },
+        systemPrompt: appendPrompt
+      }),
+      'v2 session/resume replay'
+    )
+    assert.equal(spawnCalls.length, 3)
+    assert.deepEqual(spawnCalls[2]?.systemPrompt, { mode: 'append', text: 'Be terse.' })
+    assert.equal(received('replay_complete').length, 1)
+  } finally {
+    conn.close()
+    ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = originalSpawn
+  }
+})

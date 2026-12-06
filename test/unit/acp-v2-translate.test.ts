@@ -11,6 +11,8 @@ import {
   toV2ResumeSessionResponse,
   toV2SessionUpdate,
   v1InitializeRequest,
+  v1NewSessionRequest,
+  v1RestoreSessionRequest,
   v1SetSessionConfigOptionRequest
 } from '../../src/acp/v2/translate.js'
 
@@ -188,6 +190,7 @@ test('toV2InitializeResponse advertises title and status capabilities, and setup
     prompt: { image: {}, embeddedContext: {} },
     delete: {},
     additionalDirectories: {},
+    systemPrompt: { mode: { override: {} } },
     title: {},
     status: {}
   })
@@ -249,4 +252,39 @@ test('v2 config option translation handles boolean options and boolean set_confi
       }),
     (err: unknown) => (err as { code?: number }).code === -32602
   )
+})
+
+test('v1NewSessionRequest and v1RestoreSessionRequest forward systemPrompt when provided', () => {
+  const prompt = { mode: 'override' as const, content: [{ type: 'text' as const, text: 'Be brief.' }] }
+
+  assert.deepEqual(v1NewSessionRequest({ cwd: '/tmp', systemPrompt: prompt }), {
+    cwd: '/tmp',
+    mcpServers: [],
+    systemPrompt: prompt
+  })
+  assert.deepEqual(v1NewSessionRequest({ cwd: '/tmp', systemPrompt: null }), {
+    cwd: '/tmp',
+    mcpServers: []
+  })
+
+  assert.deepEqual(v1RestoreSessionRequest({ sessionId: 's1', cwd: '/tmp', systemPrompt: prompt }), {
+    method: 'resume',
+    request: { sessionId: 's1', cwd: '/tmp', mcpServers: [], systemPrompt: prompt }
+  })
+  assert.deepEqual(
+    v1RestoreSessionRequest({
+      sessionId: 's1',
+      cwd: '/tmp',
+      replayFrom: { type: 'start' },
+      systemPrompt: prompt
+    }),
+    {
+      method: 'load',
+      request: { sessionId: 's1', cwd: '/tmp', mcpServers: [], systemPrompt: prompt }
+    }
+  )
+  assert.deepEqual(v1RestoreSessionRequest({ sessionId: 's1', cwd: '/tmp', systemPrompt: null }), {
+    method: 'resume',
+    request: { sessionId: 's1', cwd: '/tmp', mcpServers: [] }
+  })
 })

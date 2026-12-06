@@ -49,6 +49,8 @@ import {
 import { SessionStore, SessionTombstonedError } from './session-store.js'
 import { SessionRepository } from './session-repository.js'
 import { PiRpcClosedError, PiRpcRequestTimeoutError } from '../pi-rpc/process.js'
+import { clientSystemPromptsEqual, type ClientSystemPrompt } from '../pi-rpc/client-system-prompt.js'
+import { SYSTEM_PROMPT_CAPABILITY, normalizeClientSystemPrompt } from './system-prompt.js'
 import { piRecord } from '../pi-rpc/protocol.js'
 import { isThinkingLevel, type ThinkingLevel } from './thinking-levels.js'
 import { promptToPiMessage } from './translate/prompt.js'
@@ -127,6 +129,11 @@ type SessionRestoreOpts = {
   cwd?: string
   additionalDirectories?: readonly string[]
   /**
+   * Explicit client system prompt from load/resume (`null` means explicitly none);
+   * omitted on lazy restores (`prompt`, config) so a live child is reused as-is.
+   */
+  systemPrompt?: ClientSystemPrompt | null
+  /**
    * Internal: the caller is a session/load whose own activeLoads tracking must
    * not be awaited inside the changed-root path (a load can never wait for
    * itself).
@@ -139,6 +146,19 @@ type SessionRestoreOpts = {
   loadArrivalBaseline?: number
   /** Internal: close-admission fence; a close/delete admitted after it fails this mutation closed. */
   closeAdmission?: number
+}
+
+function hasSessionChildConfig(opts?: SessionRestoreOpts): boolean {
+  return opts?.additionalDirectories !== undefined || opts?.systemPrompt !== undefined
+}
+
+function matchesRequestedChildConfig(session: PiAcpSession, opts?: SessionRestoreOpts): boolean {
+  return (
+    (opts?.additionalDirectories === undefined ||
+      workspaceRootsEquivalent(session.additionalDirectories, opts.additionalDirectories)) &&
+    (opts?.systemPrompt === undefined ||
+      clientSystemPromptsEqual(session.clientSystemPrompt, opts.systemPrompt ?? undefined))
+  )
 }
 
 export class PiAcpAgent {
@@ -218,12 +238,23 @@ export class PiAcpAgent {
   private supportsNotices = false
   private supportsBooleanConfigOptions = false
 
+  // In-memory client systemPrompt for open sessions on this connection so a
+  // quarantined/crashed Pi subprocess lazily restored by prompt() or
+  // setSessionConfigOption() keeps its configured systemPrompt until close.
+  private readonly sessionSystemPrompts = new Map<string, ClientSystemPrompt>()
+
+  private recordSessionSystemPrompt(sessionId: string, prompt: ClientSystemPrompt | undefined): void {
+    if (prompt) this.sessionSystemPrompts.set(sessionId, prompt)
+    else this.sessionSystemPrompts.delete(sessionId)
+  }
+
   dispose(): void {
     // Marking disposed first lets every in-flight create/restore that crosses
     // its next await boundary dispose its fresh process instead of
     // registering it; disposeAll then closes everything already registered.
     this.disposed = true
     this.listSnapshots.clear()
+    this.sessionSystemPrompts.clear()
     this.sessions.disposeAll()
   }
 
@@ -235,6 +266,7 @@ export class PiAcpAgent {
   async disposeAndWait(timeoutMs: number): Promise<void> {
     this.disposed = true
     this.listSnapshots.clear()
+    this.sessionSystemPrompts.clear()
     await this.sessions.disposeAllAndWait(timeoutMs)
   }
 
@@ -251,6 +283,7 @@ export class PiAcpAgent {
   }
 
   private async cleanupFailedNewSession(sessionId: string): Promise<void> {
+    this.sessionSystemPrompts.delete(sessionId)
     const aliases = this.knownSessionFiles(sessionId)
     const cleanup = Promise.resolve()
       .then(async () => {
@@ -534,6 +567,7 @@ export class PiAcpAgent {
     this.bumpCancellationEpoch(sessionId)
     this.bumpLoadGeneration(sessionId)
     this.bumpCloseAdmission(sessionId)
+    this.sessionSystemPrompts.delete(sessionId)
 
     const closing = Promise.resolve()
       .then(async () => {
@@ -553,6 +587,7 @@ export class PiAcpAgent {
         await this.waitForConfigMutations(sessionId)
         await this.waitForTitleMutations(sessionId)
         await this.closeSessionResources(sessionId)
+        this.sessionSystemPrompts.delete(sessionId)
       })
       .finally(() => {
         if (this.closingSessions.get(sessionId) === closing) {
@@ -630,9 +665,9 @@ export class PiAcpAgent {
     // supplies a replacement root list (load/resume) must not reuse a live
     // child configured with different roots; same roots reuse it.
     while (true) {
-      // A root-supplying request must not commit past a validating load's
-      // admission fences, which land when the validation settles.
-      if (opts?.additionalDirectories !== undefined) await this.waitForSessionValidation(sessionId)
+      // A child-config-supplying request must not commit past a validating
+      // load's admission fences, which land when the validation settles.
+      if (hasSessionChildConfig(opts)) await this.waitForSessionValidation(sessionId)
       // Re-entry follows an await (active-load wait or joining an in-flight
       // restore); a newer load may have taken over during it.
       this.assertRootMutationCurrent(sessionId, opts)
@@ -642,17 +677,14 @@ export class PiAcpAgent {
       const existing = this.sessions.maybeGet(sessionId)
       if (existing) {
         this.assertRequestedSessionCwd(existing.cwd, opts?.cwd)
-        if (
-          opts?.additionalDirectories === undefined ||
-          workspaceRootsEquivalent(existing.additionalDirectories, opts.additionalDirectories)
-        ) {
+        if (!opts || matchesRequestedChildConfig(existing, opts)) {
           return existing
         }
         // A live load's freshly restored child is provisional until that load
         // settles; wait instead of destroying it mid-flight. Loads themselves
         // never wait here (they would wait on their own tracking): they own
         // generation-guarded teardown of whatever survives their fencing.
-        if (!opts?.loadOwned && this.activeLoads.has(sessionId)) {
+        if (!opts.loadOwned && this.activeLoads.has(sessionId)) {
           await this.waitForActive(this.activeLoads, sessionId)
           continue
         }
@@ -665,10 +697,7 @@ export class PiAcpAgent {
       if (inFlight) {
         const session = await inFlight
         this.assertRequestedSessionCwd(session.cwd, opts?.cwd)
-        if (
-          opts?.additionalDirectories === undefined ||
-          workspaceRootsEquivalent(session.additionalDirectories, opts.additionalDirectories)
-        ) {
+        if (matchesRequestedChildConfig(session, opts)) {
           return session
         }
         continue
@@ -714,13 +743,14 @@ export class PiAcpAgent {
       const session = this.sessions.maybeGet(sessionId)
       if (session) {
         const shutdown = session.shutdown()
+        this.sessionSystemPrompts.delete(sessionId)
         this.sessions.close(sessionId)
         await shutdown
       }
 
       // A validating load's admission fences must land before this
-      // replacement commits its (possibly stale) roots.
-      if (opts.additionalDirectories !== undefined) await this.waitForSessionValidation(sessionId)
+      // replacement commits its (possibly stale) child config.
+      if (hasSessionChildConfig(opts)) await this.waitForSessionValidation(sessionId)
 
       // A close or delete admitted while the old child was settling owns the
       // session now; the replacement fails closed instead of overriding it
@@ -751,6 +781,8 @@ export class PiAcpAgent {
     this.assertRequestedSessionCwd(stored.cwd, opts?.cwd)
     const cwd = stored.cwd
     const additionalDirectories = opts?.additionalDirectories ?? stored.additionalDirectories
+    const systemPrompt =
+      opts?.systemPrompt === undefined ? this.sessionSystemPrompts.get(sessionId) : (opts.systemPrompt ?? undefined)
 
     // pi does not coordinate concurrent writers on a session file, so a
     // replacement must not open this session's file while the child it
@@ -766,7 +798,8 @@ export class PiAcpAgent {
       cwd,
       sessionPath: stored.sessionFile,
       piCommand: process.env.PI_ACP_PI_COMMAND,
-      ...(additionalDirectories.length ? { additionalDirectories } : {})
+      ...(additionalDirectories.length ? { additionalDirectories } : {}),
+      ...(systemPrompt ? { systemPrompt } : {})
     })
 
     // The connection may have been torn down while the spawn was in flight;
@@ -833,7 +866,8 @@ export class PiAcpAgent {
       supportsBooleanConfigOptions: this.supportsBooleanConfigOptions,
       authMethods: this.authMethods,
       supportsElicitationForm: this.supportsElicitationForm,
-      additionalDirectories
+      additionalDirectories,
+      systemPrompt
     })
 
     let explicitTitle: string | undefined
@@ -851,6 +885,15 @@ export class PiAcpAgent {
         this.sessions.retireProcess(sessionId, proc, [stored.sessionFile])
       }
       throw error
+    }
+
+    if (
+      opts?.systemPrompt !== undefined &&
+      session.proc === proc &&
+      !this.closingSessions.has(sessionId) &&
+      !this.deletingSessions.has(sessionId)
+    ) {
+      this.recordSessionSystemPrompt(sessionId, systemPrompt)
     }
 
     if (explicitTitle) {
@@ -884,22 +927,22 @@ export class PiAcpAgent {
       const session = await this.restoreSession(sessionId, opts)
 
       // A validating load admitted mid-restore must land its fences before
-      // these restored roots commit.
-      if (opts?.additionalDirectories !== undefined) await this.waitForSessionValidation(sessionId)
+      // these restored child settings commit.
+      if (hasSessionChildConfig(opts)) await this.waitForSessionValidation(sessionId)
 
       // A load can begin after the wait resolves but while restoration is in
       // flight. Never hand its provisional process to resume/config callers.
       if (!this.activeLoads.has(sessionId) && !this.supersededByValidLoad(sessionId, baseline)) {
         return session
       }
-      if (opts?.additionalDirectories !== undefined) {
-        // Stale roots the newer owner already replaced: fail closed instead
-        // of re-applying them behind its back.
+      if (hasSessionChildConfig(opts)) {
+        // Stale child config the newer owner already replaced: fail closed
+        // instead of re-applying it behind its back.
         if (this.supersededByValidLoad(sessionId, baseline)) {
           throw RequestError.requestCancelled({}, `session superseded by a newer load while restoring: ${sessionId}`)
         }
         // An older load is still settling: wait and retry so these newer
-        // roots replace its surviving child.
+        // settings replace its surviving child.
         await this.waitForActive(this.activeLoads, sessionId)
         continue
       }
@@ -967,6 +1010,7 @@ export class PiAcpAgent {
           close: {},
           delete: {},
           additionalDirectories: {},
+          systemPrompt: SYSTEM_PROMPT_CAPABILITY,
           title: {},
           status: {}
         }
@@ -975,8 +1019,9 @@ export class PiAcpAgent {
   }
 
   async newSession(params: NewSessionRequest, opts?: { onAvailableCommands?: (commands: AvailableCommand[]) => void }) {
-    assertValidSessionCwd(params.cwd)
     assertNoMcpServers(params.mcpServers)
+    const systemPrompt = normalizeClientSystemPrompt(params.systemPrompt)
+    assertValidSessionCwd(params.cwd)
     const additionalDirectories = normalizeAdditionalDirectories(params.cwd, params.additionalDirectories)
 
     const session = await this.sessions.create({
@@ -991,8 +1036,10 @@ export class PiAcpAgent {
       supportsBooleanConfigOptions: this.supportsBooleanConfigOptions,
       authMethods: this.authMethods,
       supportsElicitationForm: this.supportsElicitationForm,
-      additionalDirectories
+      additionalDirectories,
+      systemPrompt
     })
+    this.recordSessionSystemPrompt(session.sessionId, systemPrompt)
 
     let configOptions: Awaited<ReturnType<typeof getSessionConfiguration>>
     try {
@@ -1400,8 +1447,9 @@ export class PiAcpAgent {
       onAvailableCommands?: (commands: AvailableCommand[]) => void
     }
   ): Promise<LoadSessionResponse> {
-    assertValidSessionCwd(params.cwd)
     assertNoMcpServers(params.mcpServers)
+    const systemPrompt = normalizeClientSystemPrompt(params.systemPrompt)
+    assertValidSessionCwd(params.cwd)
     const additionalDirectories = normalizeAdditionalDirectories(params.cwd, params.additionalDirectories)
 
     const cwd = params.cwd
@@ -1475,22 +1523,24 @@ export class PiAcpAgent {
       Promise.resolve().then(async () => {
         this.assertLoadActive(params.sessionId, generation)
 
-        // A load owns its replacement teardown without publishing it as a public
-        // close. A later session/close can therefore invalidate and await this
-        // whole operation instead of coalescing with only the teardown.
-        const existing = this.sessions.maybeGet(params.sessionId)
-        if (existing || this.restoringSessions.has(params.sessionId) || this.activePrompts.has(params.sessionId)) {
-          await this.closeSessionResources(params.sessionId)
-          this.assertLoadActive(params.sessionId, generation)
-          discardEngineUpdates?.()
-        }
-
-        const session = await this.restoreSession(params.sessionId, {
-          cwd,
-          additionalDirectories,
-          loadOwned: true
-        })
+        let session: PiAcpSession | undefined
         try {
+          // A load owns its replacement teardown without publishing it as a public
+          // close. A later session/close can therefore invalidate and await this
+          // whole operation instead of coalescing with only the teardown.
+          const existing = this.sessions.maybeGet(params.sessionId)
+          if (existing || this.restoringSessions.has(params.sessionId) || this.activePrompts.has(params.sessionId)) {
+            await this.closeSessionResources(params.sessionId)
+            this.assertLoadActive(params.sessionId, generation)
+            discardEngineUpdates?.()
+          }
+
+          session = await this.restoreSession(params.sessionId, {
+            cwd,
+            additionalDirectories,
+            systemPrompt: systemPrompt ?? null,
+            loadOwned: true
+          })
           this.assertLoadActive(params.sessionId, generation)
           acceptLiveSource?.(session.sourceSeq)
           const proc = session.proc
@@ -1501,7 +1551,7 @@ export class PiAcpAgent {
             supportsTerminalOutputMeta: this.supportsTerminalOutputMeta,
             supportsDisplayTerminals: this.supportsDisplayTerminals,
             assertActive: () => this.assertLoadActive(params.sessionId, generation),
-            sendUpdate: update => this.sendLoadUpdate(session, generation, update),
+            sendUpdate: update => this.sendLoadUpdate(session!, generation, update),
             consumeBufferedLiveUpdates: opts?.consumeBufferedLiveUpdates
           })
 
@@ -1545,12 +1595,16 @@ export class PiAcpAgent {
           // load's teardown owns the session, and evicting it would kill the
           // winner's fresh child.
           if (
+            session &&
             !this.supersededByValidLoad(params.sessionId, arrival) &&
             !this.sessions.evictIfCurrent(params.sessionId, session)
           ) {
             // A newer load already registered its own session under this id; this
             // one still has to be retired through the replacement barrier.
             this.sessions.retire(session)
+          }
+          if (!this.supersededByValidLoad(params.sessionId, arrival)) {
+            this.sessionSystemPrompts.delete(params.sessionId)
           }
           throw error
         }
@@ -1564,8 +1618,9 @@ export class PiAcpAgent {
     params: ResumeSessionRequest,
     opts?: { onAvailableCommands?: (commands: AvailableCommand[]) => void }
   ): Promise<ResumeSessionResponse> {
-    assertValidSessionCwd(params.cwd)
     assertNoMcpServers(params.mcpServers)
+    const systemPrompt = normalizeClientSystemPrompt(params.systemPrompt)
+    assertValidSessionCwd(params.cwd)
     const additionalDirectories = normalizeAdditionalDirectories(params.cwd, params.additionalDirectories)
 
     const cwd = params.cwd
@@ -1587,6 +1642,7 @@ export class PiAcpAgent {
       const session = await this.restoreSessionAwaitingLoads(params.sessionId, {
         cwd,
         additionalDirectories,
+        systemPrompt: systemPrompt ?? null,
         loadArrivalBaseline
       })
 
@@ -1609,7 +1665,9 @@ export class PiAcpAgent {
       } catch (error) {
         if (session.isUnavailable()) {
           session.dispose({ expected: false })
-          this.sessions.evictIfCurrent(params.sessionId, session)
+          if (this.sessions.evictIfCurrent(params.sessionId, session)) {
+            this.sessionSystemPrompts.delete(params.sessionId)
+          }
         }
         throw error
       }

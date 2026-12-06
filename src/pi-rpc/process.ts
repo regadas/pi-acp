@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { buildPiInvocation, getPiCommand } from './command.js'
 import { killProcessTree, killPosixProcessGroup, type TreeKillResult } from './process-tree.js'
 import { appendPathSegments } from './raw-path.js'
+import { CLIENT_SYSTEM_PROMPT_ENV, type ClientSystemPrompt } from './client-system-prompt.js'
 import { WORKSPACE_ROOTS_ENV } from './workspace-instructions.js'
 import { LfLineDecoder } from './line-decoder.js'
 import { assertSupportedPiVersion, PiVersionError } from './version.js'
@@ -128,6 +129,8 @@ type SpawnParams = {
   sessionPath?: string
   /** Additional validated workspace roots passed to the adapter extension via child env. */
   additionalDirectories?: readonly string[]
+  /** Request-scoped client system prompt passed to the adapter extension via child env. */
+  systemPrompt?: ClientSystemPrompt
   /** Cancels the version preflight before the RPC child is spawned. */
   signal?: AbortSignal
   /**
@@ -456,6 +459,11 @@ export class PiRpcProcess {
       // An inherited value (e.g. a poisoned parent environment) must never
       // configure a root-less child.
       delete env[WORKSPACE_ROOTS_ENV]
+    }
+    if (params.systemPrompt) {
+      env[CLIENT_SYSTEM_PROMPT_ENV] = JSON.stringify(params.systemPrompt)
+    } else {
+      delete env[CLIENT_SYSTEM_PROMPT_ENV]
     }
     const child = spawn(invocation.executable, invocation.args, {
       cwd: params.cwd,

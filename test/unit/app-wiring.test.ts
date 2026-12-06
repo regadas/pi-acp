@@ -59,6 +59,7 @@ test('app wiring: initialize advertises exactly the implemented capabilities', a
     close: {},
     delete: {},
     additionalDirectories: {},
+    systemPrompt: { mode: { override: {} } },
     title: {},
     status: {}
   })
