@@ -23,6 +23,14 @@ import {
   parseClientSystemPromptEnv,
   type ClientSystemPrompt
 } from './client-system-prompt.js'
+import {
+  PI_ACP_MCP_SERVERS_FILE_ENV,
+  consumeClientMcpServersFile,
+  parsePiMcpServerEntries,
+  type PiMcpHttpServerConfig,
+  type PiMcpServerEntry,
+  type PiMcpStdioServerConfig
+} from './client-mcp-servers.js'
 
 // Public Pi extension surface only; Pi is supplied by the user's installation.
 type Context = {
@@ -61,7 +69,7 @@ type HookEvent = {
   prompt?: string
   images?: unknown[]
   systemPrompt?: string
-  systemPromptOptions?: { sections?: Record<string, string> }
+  systemPromptOptions?: { sections?: Record<string, string>; forceSystemPrompt?: string }
   message?: { role?: string; content?: unknown; customType?: string; details?: unknown }
   outcome?: string
   entries?: Draft[]
@@ -89,11 +97,13 @@ type Pi = {
       ctx: Context
     ): Promise<ToolResult>
   }): void
+  registerMcpServer?(name: string, config: PiMcpStdioServerConfig | PiMcpHttpServerConfig): void
 }
 
 const REGISTRY = Symbol.for('@agegr/pi-web/session-liveness/v1')
 const WORKSPACE_ROOTS_REGISTRY = Symbol.for('@regadas/pi-acp/workspace-roots/v1')
 const CLIENT_SYSTEM_PROMPT_REGISTRY = Symbol.for('@regadas/pi-acp/client-system-prompt/v1')
+const CLIENT_MCP_SERVERS_REGISTRY = Symbol.for('@regadas/pi-acp/client-mcp-servers/v1')
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
 const canonicalUuid = new RegExp(`^${UUID}$`)
 type SnapshotNode = { id?: unknown; kind?: unknown; state?: unknown; children?: SnapshotNode[] }
@@ -279,6 +289,27 @@ export default function acpExtension(pi: Pi): void {
         : undefined
   globals[CLIENT_SYSTEM_PROMPT_REGISTRY] = clientSystemPrompt
   delete process.env[CLIENT_SYSTEM_PROMPT_ENV]
+  const hasClientMcpServersEnv = process.env[PI_ACP_MCP_SERVERS_FILE_ENV] !== undefined
+  const clientMcpServers: PiMcpServerEntry[] = hasClientMcpServersEnv
+    ? consumeClientMcpServersFile(process.env)
+    : (parsePiMcpServerEntries(globals[CLIENT_MCP_SERVERS_REGISTRY]) ?? [])
+  globals[CLIENT_MCP_SERVERS_REGISTRY] = clientMcpServers
+  if (clientMcpServers.length > 0) {
+    if (typeof pi.registerMcpServer !== 'function') {
+      console.error(
+        'pi-acp: installed pi version does not support registerMcpServer; client-provided MCP servers were not registered'
+      )
+    } else {
+      for (const entry of clientMcpServers) {
+        try {
+          pi.registerMcpServer(entry.name, structuredClone(entry.config))
+        } catch (error) {
+          const reason = error instanceof Error && error.name ? error.name : 'Error'
+          console.error(`pi-acp: failed to register client MCP server "${entry.name}" (${reason})`)
+        }
+      }
+    }
+  }
   let cancelling = false
   let admission: { id: string } | undefined
   let expectedInput: { text: string; hasImages: boolean } | undefined
@@ -949,7 +980,16 @@ export default function acpExtension(pi: Pi): void {
     generateTitle(titleFirstPrompt, description, ctx)
   })
 
+  let pendingOverridePrompt:
+    { options: { sections?: Record<string, string>; forceSystemPrompt?: string }; basePrompt: string } | undefined
+
+  const formatOverridePrompt = (basePrompt: string, rawMcpSection: unknown): string => {
+    const mcpSection = typeof rawMcpSection === 'string' && rawMcpSection.trim() ? rawMcpSection : undefined
+    return mcpSection ? `${basePrompt}\n\n${mcpSection}` : basePrompt
+  }
+
   pi.on('before_agent_start', event => {
+    pendingOverridePrompt = undefined
     if (expectedInput !== undefined) {
       expectedInput =
         typeof event.prompt === 'string'
@@ -976,8 +1016,17 @@ export default function acpExtension(pi: Pi): void {
           : clientSystemPrompt.text
       }
     }
+    const basePrompt = [clientSystemPrompt.text, workspaceSection]
+      .filter((part): part is string => Boolean(part))
+      .join('\n\n')
+    // CLI extensions run before Pi's built-in MCP extension; retain the shared
+    // options reference so agent_start can refresh forceSystemPrompt once
+    // builtin:mcp has populated sections.mcp_servers.
+    if (event.systemPromptOptions) {
+      pendingOverridePrompt = { options: event.systemPromptOptions, basePrompt }
+    }
     return {
-      systemPrompt: workspaceSection ? `${clientSystemPrompt.text}\n\n${workspaceSection}` : clientSystemPrompt.text
+      systemPrompt: formatOverridePrompt(basePrompt, sections?.mcp_servers)
     }
   })
   const recordWorkflowChild = (childId: unknown, parentId: unknown) => {
@@ -1216,6 +1265,12 @@ export default function acpExtension(pi: Pi): void {
     }
   })
   pi.on('agent_start', () => {
+    if (pendingOverridePrompt) {
+      const { options, basePrompt } = pendingOverridePrompt
+      pendingOverridePrompt = undefined
+      const refreshed = formatOverridePrompt(basePrompt, options.sections?.mcp_servers)
+      if (options.forceSystemPrompt !== refreshed) options.forceSystemPrompt = refreshed
+    }
     if (!modelActive) foregroundRun = false
     modelActive = true
   })
@@ -1223,6 +1278,7 @@ export default function acpExtension(pi: Pi): void {
     if (foregroundRun && event.message?.role === 'assistant') providerSeq = ++seq
   })
   pi.on('agent_settled', () => {
+    pendingOverridePrompt = undefined
     modelActive = false
     // A settlement the barrier did not release (rejected continuation, hard exit) is never success.
     if (owner && foregroundRun && !cancelling && required.size)

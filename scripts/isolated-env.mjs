@@ -36,9 +36,9 @@ export async function withIsolation(prefix, run) {
  * disposable `dirs` instead of the real home — pi's default session directory
  * follows the disposable agent dir — and scrubs inherited launch and session
  * overrides (`PI_ACP_PI_COMMAND`, `PI_ACP_REEXEC`, `PI_ACP_WORKSPACE_ROOTS`,
- * `PI_ACP_SYSTEM_PROMPT`, `PI_CODING_AGENT_SESSION_DIR`) so default resolution
- * is exercised and discovery assertions stay deterministic. Everything else
- * (PATH, NODE_*, ...) passes through unchanged.
+ * `PI_ACP_SYSTEM_PROMPT`, `PI_ACP_MCP_SERVERS_FILE`, `PI_CODING_AGENT_SESSION_DIR`)
+ * so default resolution is exercised and discovery assertions stay deterministic.
+ * Everything else (PATH, NODE_*, ...) passes through unchanged.
  */
 export function isolatedEnv(env, dirs) {
   const isolated = {
@@ -54,5 +54,6 @@ export function isolatedEnv(env, dirs) {
   delete isolated.PI_CODING_AGENT_SESSION_DIR
   delete isolated.PI_ACP_WORKSPACE_ROOTS
   delete isolated.PI_ACP_SYSTEM_PROMPT
+  delete isolated.PI_ACP_MCP_SERVERS_FILE
   return isolated
 }

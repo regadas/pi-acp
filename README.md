@@ -101,7 +101,7 @@ Boring but true:
 
 - **Local, not sandboxed.** pi reads files and runs commands on your machine, like always. The adapter doesn't add filesystem or terminal delegation.
 - **Extra workspace roots are for instructions, not access.** Each additional root contributes its `AGENTS.md`-family instruction file (first match, pi's precedence) as a labeled system-prompt section — nothing else. No filesystem grants, no settings or extensions from those roots, and changing the root list restarts pi (cancelling any running turn).
-- **No client-mounted MCP.** ACP `mcpServers` requests are rejected; servers configured inside pi work as usual. This gap means the adapter is **not fully ACP v1 conformant** — see the [compatibility audit](docs/acp-compatibility-audit.md).
+- **Client-mounted MCP.** ACP `mcpServers` (`stdio`, streamable `http`, and MCP-over-ACP `acp`) are bridged into each session's pi process via `pi.registerMcpServer` (`type: "acp"` requires `pi >= 1.8.0`; legacy `sse` is rejected with `-32602`); configs are passed through a one-shot mode-`0600` temp file and never persisted to disk. Servers configured inside pi (`mcp.json`) work as usual and take precedence on name collisions.
 - **One writer per session.** Don't drive the same session from two clients at once.
 - **Delegated runs stay in the conversation.** Required subagent runs hold the turn open until they deliver (plus one more model cycle); `acp_detach` opts out for fire-and-forget work.
 

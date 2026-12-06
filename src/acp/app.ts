@@ -1,6 +1,13 @@
-import { agent as acpAgent, methods, RequestError, type AgentApp } from '@agentclientprotocol/sdk/unstable'
+import {
+  agent as acpAgent,
+  McpOverAcpCaller,
+  methods,
+  RequestError,
+  type AgentApp
+} from '@agentclientprotocol/sdk/unstable'
+import { McpOverAcpHttpBridge } from '@agentclientprotocol/sdk/experimental/mcp-http'
 import { agentProtocolRouter, type AgentProtocolRouter } from '@agentclientprotocol/sdk/experimental/v2/unstable'
-import { PiAcpAgent } from './agent.js'
+import { PI_ACP_VERSION, PiAcpAgent } from './agent.js'
 import { ClientConnection } from './client.js'
 import { createPiAcpV2AgentApp } from './v2/app.js'
 import type { SessionStore } from './session-store.js'
@@ -20,6 +27,8 @@ export function createPiAcpAgentApp(opts?: {
   // ACP wire state is connection-scoped. `initializing` closes the race where
   // two concurrent initialize requests both observed a false boolean.
   let initializeState: 'uninitialized' | 'initializing' | 'initialized' = 'uninitialized'
+  const mcpCaller = new McpOverAcpCaller({ clientInfo: { name: 'pi-acp', version: PI_ACP_VERSION } })
+  const mcpBridge = new McpOverAcpHttpBridge(mcpCaller)
 
   const getAgent = (): PiAcpAgent => {
     if (!active) throw RequestError.internalError({}, 'pi-acp agent is not connected')
@@ -36,7 +45,9 @@ export function createPiAcpAgentApp(opts?: {
 
   return acpAgent({ name: 'pi-acp' })
     .onConnect(connection => {
-      const agent = new PiAcpAgent(new ClientConnection(connection.client), opts?.store)
+      const agent = new PiAcpAgent(new ClientConnection(connection.client), opts?.store, {
+        adaptAcpMcpServer: server => mcpBridge.toHttp(connection.client, server)
+      })
       active = agent
       initializeState = 'uninitialized'
       opts?.onAgent?.(agent)
@@ -87,6 +98,7 @@ export function createPiAcpAgentApp(opts?: {
     .onRequest(methods.agent.session.setConfigOption, ctx => getInitializedAgent().setSessionConfigOption(ctx.params))
     .onRequest(methods.agent.session.prompt, ctx => getInitializedAgent().prompt(ctx.params, ctx.signal))
     .onNotification(methods.agent.session.cancel, ctx => getInitializedAgent().cancel(ctx.params))
+    .onNotification(methods.agent.mcp.message, mcpCaller.handleNotification)
 }
 
 /**

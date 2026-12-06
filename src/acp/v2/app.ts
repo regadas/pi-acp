@@ -1,7 +1,8 @@
 import { RequestError, type AvailableCommand } from '@agentclientprotocol/sdk/unstable'
+import { McpOverAcpHttpBridge } from '@agentclientprotocol/sdk/experimental/mcp-http'
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import { randomUUID } from 'node:crypto'
-import { PiAcpAgent } from '../agent.js'
+import { PI_ACP_VERSION, PiAcpAgent } from '../agent.js'
 import { V2ClientConnection } from './client.js'
 import type { SessionStore } from '../session-store.js'
 import {
@@ -46,6 +47,8 @@ export function createPiAcpV2AgentApp(opts?: {
   let active: PiAcpAgent | null = null
   let conn: V2ClientConnection | null = null
   let initializeState: 'uninitialized' | 'initializing' | 'initialized' = 'uninitialized'
+  const mcpCaller = new v2.McpOverAcpCaller({ clientInfo: { name: 'pi-acp', version: PI_ACP_VERSION } })
+  const mcpBridge = new McpOverAcpHttpBridge(mcpCaller)
   /**
    * Each in-flight prompt's wrapper finalization — its turn settled and its
    * final updates flushed. close/delete await them, so the last idle state
@@ -133,7 +136,10 @@ export function createPiAcpV2AgentApp(opts?: {
     .agent({ name: 'pi-acp' })
     .onConnect(connection => {
       const client = new V2ClientConnection(connection.client)
-      const agent = new PiAcpAgent(client, opts?.store, { supportsDisplayTerminals: true })
+      const agent = new PiAcpAgent(client, opts?.store, {
+        supportsDisplayTerminals: true,
+        adaptAcpMcpServer: server => mcpBridge.toHttp(connection.client, server)
+      })
       conn = client
       active = agent
       initializeState = 'uninitialized'
@@ -369,6 +375,7 @@ export function createPiAcpV2AgentApp(opts?: {
       cancelGenerations.set(sessionId, (cancelGenerations.get(sessionId) ?? 0) + 1)
       return getInitializedAgent().cancel(ctx.params)
     })
+    .onNotification(v2.methods.agent.mcp.message, mcpCaller.handleNotification)
 }
 
 function jsonRpcError(error: unknown): { code: number; message: string; data?: unknown } {

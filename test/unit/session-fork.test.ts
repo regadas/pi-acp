@@ -485,13 +485,13 @@ test('PiAcpAgent.forkSession: validates cursorId, sessionId, mcpServers, systemP
       (err: unknown) => (err as RequestError).code === -32602
     )
 
-    // non-empty mcpServers rejected with -32602
+    // invalid/unsupported mcpServers rejected with -32602
     await assert.rejects(
       () =>
         agent.forkSession({
           sessionId: 'any',
           cwd,
-          mcpServers: [{ name: 'srv', command: 'echo', args: [], env: [] }]
+          mcpServers: [{ type: 'sse', name: 'srv', url: 'https://mcp.example.com/sse', headers: [] }]
         }),
       (err: unknown) => (err as RequestError).code === -32602
     )

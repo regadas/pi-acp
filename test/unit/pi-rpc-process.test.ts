@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -12,7 +13,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
@@ -1778,3 +1779,75 @@ test('PiRpcProcess.spawn passes additional workspace roots to the child env only
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test(
+  'PiRpcProcess.spawn passes mcpServers via a private 0600 temp file, scrubs inherited env, and cleans up on exit',
+  { skip: isWindows },
+  async () => {
+    clearPiVersionCacheForTests()
+    const dir = mkdtempSync(join(tmpdir(), 'pi-acp-mcp-env-'))
+    const stub = join(dir, 'pi-mcp-env')
+    const capture = join(dir, 'capture.json')
+    writeFileSync(
+      stub,
+      '#!/usr/bin/env node\n' +
+        `if (process.argv[2] === '--version') console.log('1.3.0');\n` +
+        `else {\n` +
+        `  const fs = require('node:fs');\n` +
+        `  const p = process.env.PI_ACP_MCP_SERVERS_FILE ?? null;\n` +
+        `  const contents = p ? fs.readFileSync(p, 'utf8') : null;\n` +
+        `  const mode = p ? fs.statSync(p).mode & 0o777 : null;\n` +
+        `  const dirMode = p ? fs.statSync(require('node:path').dirname(p)).mode & 0o777 : null;\n` +
+        `  fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ p, contents, mode, dirMode, argv: process.argv, envStr: JSON.stringify(process.env) }));\n` +
+        `}\n`
+    )
+    chmodSync(stub, 0o755)
+
+    const previousMcp = process.env.PI_ACP_MCP_SERVERS_FILE
+    process.env.PI_ACP_MCP_SERVERS_FILE = '/tmp/poisoned-inherited-mcp.json'
+    try {
+      const secret = 'super-secret-bearer-token-9999'
+      let proc = await PiRpcProcess.spawn({
+        cwd: dir,
+        piCommand: stub,
+        mcpServers: [
+          {
+            name: 'docs',
+            config: { url: 'https://mcp.example.com', headers: { Authorization: `Bearer ${secret}` } }
+          }
+        ]
+      })
+      await proc.whenTerminated()
+      const first = JSON.parse(readFileSync(capture, 'utf8')) as {
+        p: string | null
+        contents: string | null
+        mode: number | null
+        dirMode: number | null
+        argv: string[]
+        envStr: string
+      }
+      assert.ok(first.p, 'PI_ACP_MCP_SERVERS_FILE must be set for configured child')
+      assert.equal(first.mode, 0o600, 'temp file must be mode 0600')
+      assert.equal(first.dirMode, 0o700, 'temp directory must be mode 0700')
+      assert.ok(!first.argv.join(' ').includes(secret), 'secrets must never appear in argv')
+      assert.ok(!first.envStr.includes(secret), 'secrets must never appear in env values')
+      assert.deepEqual(JSON.parse(first.contents!), [
+        {
+          name: 'docs',
+          config: { url: 'https://mcp.example.com', headers: { Authorization: `Bearer ${secret}` } }
+        }
+      ])
+      assert.equal(existsSync(first.p!), false, 'temp file must be cleaned up on child termination')
+      assert.equal(existsSync(dirname(first.p!)), false, 'temp dir must be cleaned up on child termination')
+
+      proc = await PiRpcProcess.spawn({ cwd: dir, piCommand: stub })
+      await proc.whenTerminated()
+      const second = JSON.parse(readFileSync(capture, 'utf8')) as { p: string | null }
+      assert.equal(second.p, null, 'unconfigured child must clear inherited PI_ACP_MCP_SERVERS_FILE')
+    } finally {
+      if (previousMcp === undefined) delete process.env.PI_ACP_MCP_SERVERS_FILE
+      else process.env.PI_ACP_MCP_SERVERS_FILE = previousMcp
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+)

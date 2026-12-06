@@ -1,22 +1,29 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import acpExtension from '../../src/pi-rpc/acp-extension.js'
 import { decodeTitleWidget, TITLE_WIDGET } from '../../src/acp/session-title.js'
 import { WORKSPACE_INSTRUCTIONS_SECTION, WORKSPACE_ROOTS_ENV } from '../../src/pi-rpc/workspace-instructions.js'
 import { CLIENT_SYSTEM_PROMPT_ENV, CLIENT_SYSTEM_PROMPT_SECTION } from '../../src/pi-rpc/client-system-prompt.js'
+import { PI_ACP_MCP_SERVERS_FILE_ENV, writeClientMcpServersFile } from '../../src/pi-rpc/client-mcp-servers.js'
 
 const key = Symbol.for('@agegr/pi-web/session-liveness/v1')
 // Process-global cache of the adapter's workspace-root bridge config; mirrors
 // the production registry symbol so tests can reset harness state.
 const WORKSPACE_ROOTS_REGISTRY = Symbol.for('@regadas/pi-acp/workspace-roots/v1')
 const CLIENT_SYSTEM_PROMPT_REGISTRY = Symbol.for('@regadas/pi-acp/client-system-prompt/v1')
+const CLIENT_MCP_SERVERS_REGISTRY = Symbol.for('@regadas/pi-acp/client-mcp-servers/v1')
 const globals = globalThis as Record<symbol, any>
 
-function harness(options: { entries?: unknown[] } = {}) {
+function harness(
+  options: {
+    entries?: unknown[]
+    registerMcpServer?: (name: string, config: unknown) => void
+  } = {}
+) {
   // Real pi runs every registered handler for a hook, in registration order.
   const hooks = new Map<string, Array<(event: any, ctx: any) => any>>()
   const events = new EventEmitter()
@@ -74,7 +81,8 @@ function harness(options: { entries?: unknown[] } = {}) {
     },
     registerTool: tool => {
       tools.set(tool.name, tool)
-    }
+    },
+    ...(options.registerMcpServer ? { registerMcpServer: options.registerMcpServer } : {})
   })
   return {
     ctx,
@@ -3758,7 +3766,7 @@ test('before_agent_start: client systemPrompt override replaces default prompt a
   assert.ok(withWorkspace?.systemPrompt?.includes('workspace root rules'))
   assert.ok(!withWorkspace?.systemPrompt?.includes('Pi default prompt'))
 
-  // Without workspace roots, override emits only the client prompt.
+  // Without workspace roots, override emits only the client prompt (unless mcp_servers section is present).
   delete registryGlobals[WORKSPACE_ROOTS_REGISTRY]
   process.env[WORKSPACE_ROOTS_ENV] = '[]'
   const hNoWs = harness()
@@ -3768,6 +3776,45 @@ test('before_agent_start: client systemPrompt override replaces default prompt a
     systemPrompt: 'Pi default prompt'
   })
   assert.equal(withoutWorkspace?.systemPrompt, 'Custom system prompt.')
+
+  // Override preserves non-empty sections.mcp_servers alongside workspace instructions (and alone), ignoring blank values.
+  const withWorkspaceAndMcp = h.emit('before_agent_start', {
+    prompt: 'hello',
+    systemPrompt: 'Pi default prompt',
+    systemPromptOptions: { sections: { mcp_servers: 'Available MCP servers:\n- docs' } }
+  })
+  assert.ok(withWorkspaceAndMcp?.systemPrompt?.startsWith('Custom system prompt.\n\n'))
+  assert.ok(withWorkspaceAndMcp?.systemPrompt?.includes('workspace root rules'))
+  assert.ok(withWorkspaceAndMcp?.systemPrompt?.endsWith('\n\nAvailable MCP servers:\n- docs'))
+
+  const withMcpOnly = hNoWs.emit('before_agent_start', {
+    prompt: 'hello',
+    systemPrompt: 'Pi default prompt',
+    systemPromptOptions: { sections: { mcp_servers: 'Available MCP servers:\n- github' } }
+  })
+  assert.equal(withMcpOnly?.systemPrompt, 'Custom system prompt.\n\nAvailable MCP servers:\n- github')
+
+  const withBlankMcp = hNoWs.emit('before_agent_start', {
+    prompt: 'hello',
+    systemPrompt: 'Pi default prompt',
+    systemPromptOptions: { sections: { mcp_servers: '   ' } }
+  })
+  assert.equal(withBlankMcp?.systemPrompt, 'Custom system prompt.')
+
+  // Real Pi runs CLI extensions before builtin:mcp populates sections.mcp_servers:
+  // agent_start refreshes forceSystemPrompt on the shared systemPromptOptions object.
+  const lateOptions: { sections: Record<string, string>; forceSystemPrompt?: string } = { sections: {} }
+  const initialOverride = hNoWs.emit('before_agent_start', {
+    prompt: 'hello',
+    systemPrompt: 'Pi default prompt',
+    systemPromptOptions: lateOptions
+  })
+  lateOptions.forceSystemPrompt = initialOverride?.systemPrompt
+  assert.equal(lateOptions.forceSystemPrompt, 'Custom system prompt.')
+  // Simulate builtin:mcp running after acp-extension in before_agent_start:
+  lateOptions.sections.mcp_servers = 'Available MCP servers:\n- late_server'
+  hNoWs.emit('agent_start', {})
+  assert.equal(lateOptions.forceSystemPrompt, 'Custom system prompt.\n\nAvailable MCP servers:\n- late_server')
 })
 
 test('titles: generates once per session at prompt time with the cheap model', async t => {
@@ -4179,4 +4226,99 @@ test('titles: a fresh session whose only prompt was a command is never titled fr
   await flush()
   assert.equal(commandFirst.completeCalls.length, 0)
   assert.deepEqual(commandFirst.titleWidgets, [], 'no title without a real user prompt')
+})
+
+test('client MCP servers: consumes one-shot file, registers servers, survives /reload with cloned config, unlinks file, scrubs env, and logs sanitized errors', t => {
+  const registryGlobals = globalThis as Record<symbol, unknown>
+  delete registryGlobals[CLIENT_MCP_SERVERS_REGISTRY]
+  const previous = process.env[PI_ACP_MCP_SERVERS_FILE_ENV]
+  const originalConsoleError = console.error
+  const errors: string[] = []
+  console.error = (...args: unknown[]) => {
+    errors.push(args.map(String).join(' '))
+  }
+  t.after(() => {
+    delete registryGlobals[CLIENT_MCP_SERVERS_REGISTRY]
+    console.error = originalConsoleError
+    if (previous === undefined) delete process.env[PI_ACP_MCP_SERVERS_FILE_ENV]
+    else process.env[PI_ACP_MCP_SERVERS_FILE_ENV] = previous
+  })
+
+  const secret = 'secret-bearer-xyz'
+  const written = writeClientMcpServersFile([
+    { name: 'local', config: { command: '/usr/bin/mcp', args: ['--stdio'], env: { API_KEY: secret } } },
+    { name: 'failing', config: { url: 'https://mcp.example.com', headers: { Authorization: `Bearer ${secret}` } } },
+    {
+      name: 'bridged',
+      config: {
+        url: 'http://127.0.0.1:9999/mcp-s',
+        headers: { Authorization: `Bearer ${secret}` },
+        protocol: '2026-07-28'
+      }
+    }
+  ])
+  process.env[PI_ACP_MCP_SERVERS_FILE_ENV] = written.filePath
+
+  const registered: Array<{ name: string; config: unknown }> = []
+  const h = harness({
+    registerMcpServer: (name, config) => {
+      if (name === 'failing') throw new TypeError(`failed with secret ${secret}`)
+      // Mutate the received config object to verify /reload gets a clean structuredClone.
+      const mutable = config as { args?: string[]; headers?: Record<string, string> }
+      if (mutable.args) mutable.args.push('--mutated')
+      if (mutable.headers) mutable.headers['X-Mutated'] = '1'
+      registered.push({ name, config: structuredClone(config) })
+    }
+  })
+  t.after(() => h.emit('session_shutdown'))
+
+  assert.equal(process.env[PI_ACP_MCP_SERVERS_FILE_ENV], undefined, 'env var must be scrubbed')
+  assert.equal(existsSync(written.filePath), false, 'one-shot file must be unlinked on load')
+  assert.equal(existsSync(dirname(written.filePath)), false, 'private parent dir must be removed')
+  assert.equal(registered.length, 2)
+  assert.equal(errors.length, 1)
+  assert.match(errors[0]!, /failed to register client MCP server "failing" \(TypeError\)/)
+  assert.ok(!errors.join('\n').includes(secret), 'stderr warning must never leak secret values')
+
+  // Factory /reload with scrubbed env re-registers all cached client MCP servers from clean clones.
+  const reloadedRegistrations: Array<{ name: string; config: unknown }> = []
+  const reloaded = harness({
+    registerMcpServer: (name, config) => {
+      reloadedRegistrations.push({ name, config })
+    }
+  })
+  t.after(() => reloaded.emit('session_shutdown'))
+  assert.deepEqual(reloadedRegistrations, [
+    { name: 'local', config: { command: '/usr/bin/mcp', args: ['--stdio'], env: { API_KEY: secret } } },
+    { name: 'failing', config: { url: 'https://mcp.example.com', headers: { Authorization: `Bearer ${secret}` } } },
+    {
+      name: 'bridged',
+      config: {
+        url: 'http://127.0.0.1:9999/mcp-s',
+        headers: { Authorization: `Bearer ${secret}` },
+        protocol: '2026-07-28'
+      }
+    }
+  ])
+
+  // Explicit empty env clears the cache so subsequent reload registers nothing.
+  process.env[PI_ACP_MCP_SERVERS_FILE_ENV] = ''
+  const clearedRegistrations: Array<{ name: string; config: unknown }> = []
+  const cleared = harness({
+    registerMcpServer: (name, config) => {
+      clearedRegistrations.push({ name, config })
+    }
+  })
+  t.after(() => cleared.emit('session_shutdown'))
+  assert.deepEqual(clearedRegistrations, [])
+
+  // Missing registerMcpServer logs a single warning and still unlinks the file.
+  errors.length = 0
+  const written2 = writeClientMcpServersFile([{ name: 'srv', config: { command: '/usr/bin/mcp' } }])
+  process.env[PI_ACP_MCP_SERVERS_FILE_ENV] = written2.filePath
+  const h2 = harness()
+  t.after(() => h2.emit('session_shutdown'))
+  assert.equal(existsSync(written2.filePath), false)
+  assert.equal(errors.length, 1)
+  assert.match(errors[0]!, /does not support registerMcpServer/)
 })

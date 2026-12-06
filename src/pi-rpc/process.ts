@@ -5,9 +5,10 @@ import { buildPiInvocation, getPiCommand } from './command.js'
 import { killProcessTree, killPosixProcessGroup, type TreeKillResult } from './process-tree.js'
 import { appendPathSegments } from './raw-path.js'
 import { CLIENT_SYSTEM_PROMPT_ENV, type ClientSystemPrompt } from './client-system-prompt.js'
+import { PI_ACP_MCP_SERVERS_FILE_ENV, writeClientMcpServersFile, type PiMcpServerEntry } from './client-mcp-servers.js'
 import { WORKSPACE_ROOTS_ENV } from './workspace-instructions.js'
 import { LfLineDecoder } from './line-decoder.js'
-import { assertSupportedPiVersion, PiVersionError } from './version.js'
+import { assertSupportedPiVersion, comparePiVersions, PiVersionError } from './version.js'
 import {
   decodeLifecycleWidget,
   decodePiRecord,
@@ -131,6 +132,8 @@ type SpawnParams = {
   additionalDirectories?: readonly string[]
   /** Request-scoped client system prompt passed to the adapter extension via child env. */
   systemPrompt?: ClientSystemPrompt
+  /** Resolved client-provided MCP servers passed via a private one-shot 0600 file. */
+  mcpServers?: readonly PiMcpServerEntry[]
   /** Cancels the version preflight before the RPC child is spawned. */
   signal?: AbortSignal
   /**
@@ -407,13 +410,24 @@ export class PiRpcProcess {
     // Fail closed on unsupported pi versions (see MIN_PI_VERSION) before
     // spawning: ACP prompt lifecycle depends on pi's settlement boundaries.
     // Launch failures resolve null here; the RPC spawn surfaces the error.
+    let detectedVersion: string | null
     try {
-      await assertSupportedPiVersion(cmd, params.cwd, params.signal, defaultCommand)
+      detectedVersion = await assertSupportedPiVersion(cmd, params.cwd, params.signal, defaultCommand)
     } catch (e) {
       if (e instanceof PiVersionError) {
         throw new PiRpcSpawnError(e.message, { code: 'UNSUPPORTED_PI_VERSION', cause: e })
       }
       throw e
+    }
+
+    const requiresStatelessMcp = params.mcpServers?.some(
+      entry => 'protocol' in entry.config && entry.config.protocol === '2026-07-28'
+    )
+    if (requiresStatelessMcp && detectedVersion !== null && comparePiVersions(detectedVersion, '1.8.0') < 0) {
+      throw new PiRpcSpawnError(
+        `MCP-over-ACP (type: "acp") requires pi >= 1.8.0 for stateless MCP 2026-07-28 support (found pi ${detectedVersion}).`,
+        { code: 'UNSUPPORTED_PI_VERSION' }
+      )
     }
 
     // Themes are noise in rpc mode; extensions and prompt templates stay on
@@ -465,17 +479,36 @@ export class PiRpcProcess {
     } else {
       delete env[CLIENT_SYSTEM_PROMPT_ENV]
     }
-    const child = spawn(invocation.executable, invocation.args, {
-      cwd: params.cwd,
-      stdio: 'pipe',
-      env,
-      shell: false,
-      // The child owns a dedicated POSIX process group: disposal terminates
-      // the whole group (see killPosixProcessGroup) so a wrapper's pi
-      // descendant cannot survive it and later double-open the session file.
-      detached: process.platform !== 'win32',
-      windowsVerbatimArguments: invocation.windowsVerbatimArguments
-    })
+    delete env[PI_ACP_MCP_SERVERS_FILE_ENV]
+    let cleanupMcpServersFile: (() => void) | undefined
+    if (params.mcpServers?.length) {
+      try {
+        const written = writeClientMcpServersFile(params.mcpServers)
+        cleanupMcpServersFile = written.cleanup
+        env[PI_ACP_MCP_SERVERS_FILE_ENV] = written.filePath
+      } catch (error) {
+        cleanupEmptySession()
+        throw error
+      }
+    }
+    let child: ChildProcessWithoutNullStreams
+    try {
+      child = spawn(invocation.executable, invocation.args, {
+        cwd: params.cwd,
+        stdio: 'pipe',
+        env,
+        shell: false,
+        // The child owns a dedicated POSIX process group: disposal terminates
+        // the whole group (see killPosixProcessGroup) so a wrapper's pi
+        // descendant cannot survive it and later double-open the session file.
+        detached: process.platform !== 'win32',
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments
+      })
+    } catch (error) {
+      cleanupMcpServersFile?.()
+      cleanupEmptySession()
+      throw error
+    }
     // Listeners attach immediately because a child can exit directly after its
     // `spawn` event. A cmd.exe wrapper child must terminate its whole process
     // tree on disposal, not just the wrapper root; a POSIX child terminates
@@ -491,6 +524,10 @@ export class PiRpcProcess {
             }
           : undefined
     )
+    if (cleanupMcpServersFile) {
+      const cleanup = cleanupMcpServersFile
+      proc.onTermination(() => cleanup())
+    }
     void proc.whenTerminated().then(cleanupEmptySession)
 
     // The OS child is alive now. Hand it to its owner before the first await
@@ -498,6 +535,7 @@ export class PiRpcProcess {
     try {
       params.onProcess?.(proc)
     } catch (error) {
+      cleanupMcpServersFile?.()
       proc.dispose()
       throw error
     }
@@ -523,6 +561,7 @@ export class PiRpcProcess {
         child.once('error', onError)
       })
     } catch (error) {
+      cleanupMcpServersFile?.()
       proc.dispose({ expected: false })
       const e = error as NodeJS.ErrnoException
       const code = typeof e.code === 'string' ? e.code : undefined

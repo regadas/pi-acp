@@ -7,6 +7,7 @@ import { stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
 import type { ClientSystemPrompt } from '../pi-rpc/client-system-prompt.js'
+import type { ClientMcpServerSpec, PiMcpServerEntry } from '../pi-rpc/client-mcp-servers.js'
 import { piRecord } from '../pi-rpc/protocol.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { sessionPathsEquivalent } from './session-cwd.js'
@@ -48,6 +49,10 @@ type SessionCreateParams = {
   additionalDirectories?: readonly string[]
   /** Request-scoped client system prompt for this session's child. */
   systemPrompt?: ClientSystemPrompt
+  /** Normalized client MCP server specs for change detection on resume. */
+  mcpServerSpecs?: readonly ClientMcpServerSpec[]
+  /** Resolved client MCP server configs passed to the pi child on spawn. */
+  mcpServers?: readonly PiMcpServerEntry[]
 }
 
 export class SessionManager {
@@ -176,6 +181,7 @@ export class SessionManager {
     piCommand?: string
     additionalDirectories?: readonly string[]
     systemPrompt?: ClientSystemPrompt
+    mcpServers?: readonly PiMcpServerEntry[]
   }): Promise<PiRpcProcess> {
     // Refuse before a child exists. A caller can reach this point long after
     // teardown began -- a restore parked on {@link waitForRetiredProcesses} is
@@ -375,7 +381,8 @@ export class SessionManager {
       sessionDirectory: resolveSessionDirectory(params.cwd).path,
       piCommand: params.piCommand,
       ...(params.additionalDirectories?.length ? { additionalDirectories: params.additionalDirectories } : {}),
-      ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {})
+      ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
+      ...(params.mcpServers?.length ? { mcpServers: params.mcpServers } : {})
     })
     this.assertNotDisposed(proc)
 
@@ -556,7 +563,8 @@ export class SessionManager {
             sessionPath: sessionFile,
             piCommand: params.piCommand,
             ...(params.additionalDirectories?.length ? { additionalDirectories: params.additionalDirectories } : {}),
-            ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {})
+            ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
+            ...(params.mcpServers?.length ? { mcpServers: params.mcpServers } : {})
           })
         } catch (error) {
           if (!(await unlinkIfPresent(sessionFile))) deferredFenceRelease = true
@@ -702,7 +710,8 @@ export class SessionManager {
       authMethods: params.authMethods,
       supportsElicitationForm: params.supportsElicitationForm,
       additionalDirectories: params.additionalDirectories,
-      clientSystemPrompt: params.systemPrompt
+      clientSystemPrompt: params.systemPrompt,
+      clientMcpServers: params.mcpServerSpecs
     })
   }
 }

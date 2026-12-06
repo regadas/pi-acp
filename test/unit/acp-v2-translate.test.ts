@@ -190,6 +190,7 @@ test('toV2InitializeResponse advertises title and status capabilities, and setup
   })
   assert.deepEqual(init.capabilities?.session, {
     prompt: { image: {}, embeddedContext: {} },
+    mcp: { stdio: {}, http: {}, acp: {} },
     delete: {},
     fork: {},
     additionalDirectories: {},
@@ -324,4 +325,13 @@ test('v1ForkSessionRequest forwards sessionId, cwd, optional cursorId, additiona
     cwd: '/tmp',
     mcpServers: []
   })
+
+  const mcpServers = [
+    { type: 'stdio' as const, name: 'local', command: '/usr/bin/mcp', args: ['--flag'] },
+    { type: 'http' as const, name: 'remote', url: 'https://mcp.example.com', headers: [] },
+    { type: 'acp' as const, name: 'editor', serverId: 'srv-1' }
+  ]
+  assert.deepEqual(v1NewSessionRequest({ cwd: '/tmp', mcpServers }).mcpServers, mcpServers)
+  assert.deepEqual(v1RestoreSessionRequest({ sessionId: 's1', cwd: '/tmp', mcpServers }).request.mcpServers, mcpServers)
+  assert.deepEqual(v1ForkSessionRequest({ sessionId: 's1', cwd: '/tmp', mcpServers }).mcpServers, mcpServers)
 })

@@ -21,6 +21,7 @@ import {
 } from '../pi-rpc/process.js'
 import { ACP_LIFECYCLE_WIDGET, decodeLifecycleWidget, type PiAssistantMessageEvent } from '../pi-rpc/protocol.js'
 import type { ClientSystemPrompt } from '../pi-rpc/client-system-prompt.js'
+import type { ClientMcpServerSpec } from '../pi-rpc/client-mcp-servers.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { terminationError, toRequestError } from './session-errors.js'
 import {
@@ -311,6 +312,8 @@ export class PiAcpSession {
   readonly additionalDirectories: readonly string[]
   /** Request-scoped client system prompt the child pi was configured with. */
   readonly clientSystemPrompt?: ClientSystemPrompt
+  /** Normalized client MCP server specs the child pi was configured with. */
+  readonly clientMcpServers: readonly ClientMcpServerSpec[]
 
   private activeAdapterPromptTurns = 0
   private customMessageSequence = 0
@@ -494,6 +497,8 @@ export class PiAcpSession {
     additionalDirectories?: readonly string[]
     /** Request-scoped client system prompt for this session's child. */
     clientSystemPrompt?: ClientSystemPrompt
+    /** Normalized client MCP server specs for this session's child. */
+    clientMcpServers?: readonly ClientMcpServerSpec[]
     /** Test seam: maximum wait for an observed out-of-band run to settle. */
     deferredAdmissionTimeoutMs?: number
     /** Test seam: output growth (native totalBytes, else escape-aware raw-text bytes) before a coalesced generic in_progress bash update is re-sent. */
@@ -503,6 +508,7 @@ export class PiAcpSession {
     this.cwd = opts.cwd
     this.additionalDirectories = opts.additionalDirectories ?? []
     this.clientSystemPrompt = opts.clientSystemPrompt
+    this.clientMcpServers = opts.clientMcpServers ?? []
     this.proc = opts.proc
     this.conn = opts.conn
     this.supportsElicitationForm = opts.supportsElicitationForm ?? false

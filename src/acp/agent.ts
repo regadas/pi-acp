@@ -52,7 +52,14 @@ import { SessionStore, SessionTombstonedError } from './session-store.js'
 import { SessionRepository, resolveSessionDirectory } from './session-repository.js'
 import { PiRpcClosedError, PiRpcRequestTimeoutError, type PiRpcProcess } from '../pi-rpc/process.js'
 import { clientSystemPromptsEqual, type ClientSystemPrompt } from '../pi-rpc/client-system-prompt.js'
+import { clientMcpServerSpecsEqual, type ClientMcpServerSpec } from '../pi-rpc/client-mcp-servers.js'
 import { SYSTEM_PROMPT_CAPABILITY, normalizeClientSystemPrompt } from './system-prompt.js'
+import {
+  assertAcpMcpBridgeAvailable,
+  normalizeClientMcpServers,
+  resolvePiMcpServers,
+  type AcpMcpServerAdapter
+} from './mcp-servers.js'
 import { piRecord } from '../pi-rpc/protocol.js'
 import { isThinkingLevel, type ThinkingLevel } from './thinking-levels.js'
 import { promptToPiMessage } from './translate/prompt.js'
@@ -70,25 +77,6 @@ import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { AvailableCommand } from '@agentclientprotocol/sdk/unstable'
 
-/**
- * pi supports MCP servers through its own configuration (user/project
- * `mcp.json`, extensions), but pi-acp does not yet bridge a client's
- * `mcpServers` into the session's pi configuration, so silently accepting
- * them would hand the client a session that is missing its requested tools.
- * Reject explicitly before any session side effects instead of degrading
- * silently.
- */
-function assertNoMcpServers(mcpServers: readonly unknown[] | undefined): void {
-  if (!mcpServers?.length) return
-  throw RequestError.invalidParams(
-    { reason: 'MCP_SERVERS_UNSUPPORTED' },
-    `pi-acp does not bridge client-provided MCP servers into pi's configuration yet, ` +
-      `so the ${mcpServers.length} requested MCP server(s) cannot be connected. ` +
-      'Remove mcpServers from the session request. To use MCP tools with pi, configure them in pi itself ' +
-      '(native mcp.json or an extension such as https://github.com/nicobailon/pi-mcp-adapter) instead.'
-  )
-}
-
 const BUILTIN_COMMAND_NAMES = new Set(builtinAvailableCommands().map(command => command.name))
 
 function mergeCommands(a: AvailableCommand[], b: AvailableCommand[]): AvailableCommand[] {
@@ -105,6 +93,7 @@ function mergeCommands(a: AvailableCommand[], b: AvailableCommand[]): AvailableC
 }
 
 const pkg = readNearestPackageJson(import.meta.url)
+export const PI_ACP_VERSION = pkg.version ?? '0.0.0'
 
 // Slightly above PiRpcProcess's 2s SIGTERM -> SIGKILL grace plus its 1s stdio
 // close fallback, so an ordinary replacement never trips the barrier while a
@@ -128,6 +117,11 @@ type SessionRestoreOpts = {
    */
   systemPrompt?: ClientSystemPrompt | null
   /**
+   * Explicit client MCP servers from load/resume (empty array means explicitly none);
+   * omitted on lazy restores (`prompt`, config) so a live child is reused as-is.
+   */
+  mcpServers?: readonly ClientMcpServerSpec[]
+  /**
    * Internal: the caller is a session/load whose own activeLoads tracking must
    * not be awaited inside the changed-root path (a load can never wait for
    * itself).
@@ -140,10 +134,12 @@ type SessionRestoreOpts = {
   loadArrivalBaseline?: number
   /** Internal: close-admission fence; a close/delete admitted after it fails this mutation closed. */
   closeAdmission?: number
+  /** Internal: invoked ONLY when this request itself spawned/registered a new child (never on reuse or in-flight join). */
+  onCreatedSession?: (created: PiAcpSession) => void
 }
 
 function hasSessionChildConfig(opts?: SessionRestoreOpts): boolean {
-  return opts?.additionalDirectories !== undefined || opts?.systemPrompt !== undefined
+  return opts?.additionalDirectories !== undefined || opts?.systemPrompt !== undefined || opts?.mcpServers !== undefined
 }
 
 function matchesRequestedChildConfig(session: PiAcpSession, opts?: SessionRestoreOpts): boolean {
@@ -151,7 +147,8 @@ function matchesRequestedChildConfig(session: PiAcpSession, opts?: SessionRestor
     (opts?.additionalDirectories === undefined ||
       workspaceRootsEquivalent(session.additionalDirectories, opts.additionalDirectories)) &&
     (opts?.systemPrompt === undefined ||
-      clientSystemPromptsEqual(session.clientSystemPrompt, opts.systemPrompt ?? undefined))
+      clientSystemPromptsEqual(session.clientSystemPrompt, opts.systemPrompt ?? undefined)) &&
+    (opts?.mcpServers === undefined || clientMcpServerSpecsEqual(session.clientMcpServers, opts.mcpServers))
   )
 }
 
@@ -226,6 +223,7 @@ export class PiAcpAgent {
   // ACP v2 native display-only terminals (`terminal_update` / `terminal_output_chunk`),
   // configured at construction only for v2 connections.
   private readonly supportsDisplayTerminals: boolean
+  private readonly adaptAcpMcpServer?: AcpMcpServerAdapter
   private supportsElicitationForm = false
   // Negotiated at initialize: the unstable `subagents` capability gates ACP
   // child-session announcements for pi-subagents activity.
@@ -235,14 +233,21 @@ export class PiAcpAgent {
   private supportsNotices = false
   private supportsBooleanConfigOptions = false
 
-  // In-memory client systemPrompt for open sessions on this connection so a
-  // quarantined/crashed Pi subprocess lazily restored by prompt() or
-  // setSessionConfigOption() keeps its configured systemPrompt until close.
+  // In-memory client systemPrompt and mcpServers for open sessions on this
+  // connection so a quarantined/crashed Pi subprocess lazily restored by
+  // prompt() or setSessionConfigOption() keeps its child config until close.
+  // Neither is persisted to SessionStore on disk.
   private readonly sessionSystemPrompts = new Map<string, ClientSystemPrompt>()
+  private readonly sessionMcpServers = new Map<string, ClientMcpServerSpec[]>()
 
   private recordSessionSystemPrompt(sessionId: string, prompt: ClientSystemPrompt | undefined): void {
     if (prompt) this.sessionSystemPrompts.set(sessionId, prompt)
     else this.sessionSystemPrompts.delete(sessionId)
+  }
+
+  private recordSessionMcpServers(sessionId: string, servers: readonly ClientMcpServerSpec[] | undefined): void {
+    if (servers?.length) this.sessionMcpServers.set(sessionId, [...servers])
+    else this.sessionMcpServers.delete(sessionId)
   }
 
   dispose(): void {
@@ -252,6 +257,7 @@ export class PiAcpAgent {
     this.disposed = true
     this.listSnapshots.clear()
     this.sessionSystemPrompts.clear()
+    this.sessionMcpServers.clear()
     this.sessions.disposeAll()
   }
 
@@ -264,17 +270,19 @@ export class PiAcpAgent {
     this.disposed = true
     this.listSnapshots.clear()
     this.sessionSystemPrompts.clear()
+    this.sessionMcpServers.clear()
     await this.sessions.disposeAllAndWait(timeoutMs)
   }
 
   constructor(
     conn: AcpClient,
     store: SessionStore = new SessionStore(),
-    opts?: { supportsDisplayTerminals?: boolean }
+    opts?: { supportsDisplayTerminals?: boolean; adaptAcpMcpServer?: AcpMcpServerAdapter }
   ) {
     this.conn = conn
     this.store = store
     this.supportsDisplayTerminals = opts?.supportsDisplayTerminals ?? false
+    this.adaptAcpMcpServer = opts?.adaptAcpMcpServer
     this.repository = new SessionRepository(store, process.env, undefined, id => this.isForkOpening(id))
     this.sessions = new SessionManager(store)
   }
@@ -286,6 +294,7 @@ export class PiAcpAgent {
     onCleanupFinished?: () => void
   ): Promise<void> {
     this.sessionSystemPrompts.delete(sessionId)
+    this.sessionMcpServers.delete(sessionId)
     const liveProc =
       proc ?? (typeof this.sessions.peek === 'function' ? this.sessions.peek(sessionId)?.proc : undefined)
     const aliases = [
@@ -605,6 +614,7 @@ export class PiAcpAgent {
     this.bumpLoadGeneration(sessionId)
     this.bumpCloseAdmission(sessionId)
     this.sessionSystemPrompts.delete(sessionId)
+    this.sessionMcpServers.delete(sessionId)
 
     const closing = Promise.resolve()
       .then(async () => {
@@ -625,6 +635,7 @@ export class PiAcpAgent {
         await this.waitForTitleMutations(sessionId)
         await this.closeSessionResources(sessionId)
         this.sessionSystemPrompts.delete(sessionId)
+        this.sessionMcpServers.delete(sessionId)
       })
       .finally(() => {
         if (this.closingSessions.get(sessionId) === closing) {
@@ -734,7 +745,9 @@ export class PiAcpAgent {
         }
         // Retire the differently configured child through the normal teardown
         // (including its replacement barrier below) and restore a fresh one.
-        return await this.restoreSessionReplacingChild(sessionId, opts)
+        const replaced = await this.restoreSessionReplacingChild(sessionId, opts)
+        opts?.onCreatedSession?.(replaced)
+        return replaced
       }
 
       const inFlight = this.restoringSessions.get(sessionId)
@@ -747,7 +760,9 @@ export class PiAcpAgent {
         continue
       }
 
-      return await this.registeredRestore(sessionId, this.restoreFromStore(sessionId, opts))
+      const created = await this.registeredRestore(sessionId, this.restoreFromStore(sessionId, opts))
+      opts?.onCreatedSession?.(created)
+      return created
     }
   }
 
@@ -788,6 +803,7 @@ export class PiAcpAgent {
       if (session) {
         const shutdown = session.shutdown()
         this.sessionSystemPrompts.delete(sessionId)
+        this.sessionMcpServers.delete(sessionId)
         this.sessions.close(sessionId)
         await shutdown
       }
@@ -827,6 +843,8 @@ export class PiAcpAgent {
     const additionalDirectories = opts?.additionalDirectories ?? stored.additionalDirectories
     const systemPrompt =
       opts?.systemPrompt === undefined ? this.sessionSystemPrompts.get(sessionId) : (opts.systemPrompt ?? undefined)
+    const mcpServerSpecs =
+      opts?.mcpServers === undefined ? (this.sessionMcpServers.get(sessionId) ?? []) : opts.mcpServers
 
     // pi does not coordinate concurrent writers on a session file, so a
     // replacement must not open this session's file while the child it
@@ -836,6 +854,14 @@ export class PiAcpAgent {
     // session id (pi reported another identity) may still append to this file.
     await this.sessions.waitForRetiredProcesses([sessionId, stored.sessionFile], this.replacementTerminationTimeoutMs)
 
+    let mcpServers: Awaited<ReturnType<typeof resolvePiMcpServers>> = []
+    if (mcpServerSpecs.length > 0) {
+      if (this.disposed) {
+        throw RequestError.internalError({}, 'pi-acp agent is disposed')
+      }
+      mcpServers = await resolvePiMcpServers(mcpServerSpecs, this.adaptAcpMcpServer)
+    }
+
     // Spawned through the session manager so the child is owned (and waited
     // for at shutdown) even if this restore disposes it below.
     const proc = await this.sessions.spawnOwned({
@@ -843,7 +869,8 @@ export class PiAcpAgent {
       sessionPath: stored.sessionFile,
       piCommand: process.env.PI_ACP_PI_COMMAND,
       ...(additionalDirectories.length ? { additionalDirectories } : {}),
-      ...(systemPrompt ? { systemPrompt } : {})
+      ...(systemPrompt ? { systemPrompt } : {}),
+      ...(mcpServers.length ? { mcpServers } : {})
     })
 
     // The connection may have been torn down while the spawn was in flight;
@@ -911,7 +938,8 @@ export class PiAcpAgent {
       authMethods: this.authMethods,
       supportsElicitationForm: this.supportsElicitationForm,
       additionalDirectories,
-      systemPrompt
+      systemPrompt,
+      mcpServerSpecs
     })
 
     let explicitTitle: string | undefined
@@ -938,6 +966,14 @@ export class PiAcpAgent {
       !this.deletingSessions.has(sessionId)
     ) {
       this.recordSessionSystemPrompt(sessionId, systemPrompt)
+    }
+    if (
+      opts?.mcpServers !== undefined &&
+      session.proc === proc &&
+      !this.closingSessions.has(sessionId) &&
+      !this.deletingSessions.has(sessionId)
+    ) {
+      this.recordSessionMcpServers(sessionId, mcpServerSpecs)
     }
 
     if (explicitTitle) {
@@ -1038,11 +1074,10 @@ export class PiAcpAgent {
       // `createPiAcpAgentApp` (src/acp/app.ts): omitted capability = unsupported.
       agentCapabilities: {
         loadSession: true,
-        // Client mcpServers are not bridged into pi's own MCP configuration
-        // (pi-side mcp.json and extensions stay usable); non-empty mcpServers
-        // are rejected explicitly in session/new, session/load, session/resume,
-        // and session/fork, and no MCP transport capability is advertised.
-        mcpCapabilities: { http: false, sse: false },
+        // Client mcpServers are bridged into pi via registerMcpServer (stdio,
+        // streamable HTTP, and MCP-over-ACP via loopback HTTP bridge); SSE is
+        // rejected explicitly.
+        mcpCapabilities: { http: true, sse: false, acp: true },
         promptCapabilities: {
           image: true,
           audio: false,
@@ -1172,18 +1207,32 @@ export class PiAcpAgent {
   }
 
   async newSession(params: NewSessionRequest, opts?: { onAvailableCommands?: (commands: AvailableCommand[]) => void }) {
-    assertNoMcpServers(params.mcpServers)
+    const mcpServerSpecs = normalizeClientMcpServers(params.mcpServers)
+    assertAcpMcpBridgeAvailable(mcpServerSpecs, this.adaptAcpMcpServer)
     const systemPrompt = normalizeClientSystemPrompt(params.systemPrompt)
     assertValidSessionCwd(params.cwd)
     const additionalDirectories = normalizeAdditionalDirectories(params.cwd, params.additionalDirectories)
+    let mcpServers: Awaited<ReturnType<typeof resolvePiMcpServers>> = []
+    if (mcpServerSpecs.length > 0) {
+      if (this.disposed) {
+        throw RequestError.internalError({}, 'pi-acp agent is disposed')
+      }
+      mcpServers = await resolvePiMcpServers(mcpServerSpecs, this.adaptAcpMcpServer)
+      if (this.disposed) {
+        throw RequestError.internalError({}, 'pi-acp agent is disposed')
+      }
+    }
 
     const session = await this.sessions.create({
       ...this.sessionRuntimeOptions(),
       cwd: params.cwd,
       additionalDirectories,
-      systemPrompt
+      systemPrompt,
+      mcpServerSpecs,
+      ...(mcpServers.length ? { mcpServers } : {})
     })
     this.recordSessionSystemPrompt(session.sessionId, systemPrompt)
+    this.recordSessionMcpServers(session.sessionId, mcpServerSpecs)
 
     return this.finalizeNewSession(session, opts)
   }
@@ -1192,7 +1241,8 @@ export class PiAcpAgent {
     params: ForkSessionRequest,
     opts?: { onAvailableCommands?: (commands: AvailableCommand[]) => void }
   ): Promise<ForkSessionResponse> {
-    assertNoMcpServers(params.mcpServers)
+    const mcpServerSpecs = normalizeClientMcpServers(params.mcpServers)
+    assertAcpMcpBridgeAvailable(mcpServerSpecs, this.adaptAcpMcpServer)
     const systemPrompt = normalizeClientSystemPrompt(params.systemPrompt)
     if (params.cursorId != null) {
       throw RequestError.invalidParams({ cursorId: params.cursorId }, 'Forking from a cursorId is not supported')
@@ -1253,6 +1303,9 @@ export class PiAcpAgent {
 
         assertSourceActive()
 
+        const mcpServers = await resolvePiMcpServers(mcpServerSpecs, this.adaptAcpMcpServer)
+        assertSourceActive()
+
         const { session, sessionFile, initialState, releaseForkFence } = await this.sessions.openForked({
           ...this.sessionRuntimeOptions(),
           sourceSessionId,
@@ -1262,6 +1315,8 @@ export class PiAcpAgent {
           cwd: params.cwd,
           additionalDirectories,
           systemPrompt,
+          mcpServerSpecs,
+          ...(mcpServers.length ? { mcpServers } : {}),
           explicitTitle,
           assertSourceActive,
           terminationTimeoutMs: this.replacementTerminationTimeoutMs
@@ -1270,6 +1325,7 @@ export class PiAcpAgent {
         let cleanupOwnsFence = false
         try {
           this.recordSessionSystemPrompt(session.sessionId, systemPrompt)
+          this.recordSessionMcpServers(session.sessionId, mcpServerSpecs)
           if (explicitTitle) session.seedExplicitTitle(explicitTitle)
           cleanupOwnsFence = true
           const response = await this.finalizeNewSession(session, {
@@ -1646,7 +1702,8 @@ export class PiAcpAgent {
       onAvailableCommands?: (commands: AvailableCommand[]) => void
     }
   ): Promise<LoadSessionResponse> {
-    assertNoMcpServers(params.mcpServers)
+    const mcpServerSpecs = normalizeClientMcpServers(params.mcpServers)
+    assertAcpMcpBridgeAvailable(mcpServerSpecs, this.adaptAcpMcpServer)
     const systemPrompt = normalizeClientSystemPrompt(params.systemPrompt)
     assertValidSessionCwd(params.cwd)
     const additionalDirectories = normalizeAdditionalDirectories(params.cwd, params.additionalDirectories)
@@ -1741,6 +1798,7 @@ export class PiAcpAgent {
             cwd,
             additionalDirectories,
             systemPrompt: systemPrompt ?? null,
+            mcpServers: mcpServerSpecs,
             loadOwned: true
           })
           this.assertLoadActive(params.sessionId, generation)
@@ -1807,6 +1865,7 @@ export class PiAcpAgent {
           }
           if (!this.supersededByValidLoad(params.sessionId, arrival)) {
             this.sessionSystemPrompts.delete(params.sessionId)
+            this.sessionMcpServers.delete(params.sessionId)
           }
           throw error
         }
@@ -1820,7 +1879,8 @@ export class PiAcpAgent {
     params: ResumeSessionRequest,
     opts?: { onAvailableCommands?: (commands: AvailableCommand[]) => void }
   ): Promise<ResumeSessionResponse> {
-    assertNoMcpServers(params.mcpServers)
+    const mcpServerSpecs = normalizeClientMcpServers(params.mcpServers)
+    assertAcpMcpBridgeAvailable(mcpServerSpecs, this.adaptAcpMcpServer)
     const systemPrompt = normalizeClientSystemPrompt(params.systemPrompt)
     assertValidSessionCwd(params.cwd)
     const additionalDirectories = normalizeAdditionalDirectories(params.cwd, params.additionalDirectories)
@@ -1844,11 +1904,16 @@ export class PiAcpAgent {
     // operation before acknowledging: an intentional same-tick resume+close
     // resolves, with the close reaping the resumed child.
     return this.trackResume(params.sessionId, async () => {
+      let createdSession: PiAcpSession | undefined
       const session = await this.restoreSessionAwaitingLoads(params.sessionId, {
         cwd,
         additionalDirectories,
         systemPrompt: systemPrompt ?? null,
-        loadArrivalBaseline
+        mcpServers: mcpServerSpecs,
+        loadArrivalBaseline,
+        onCreatedSession: created => {
+          createdSession = created
+        }
       })
 
       let configOptions: Awaited<ReturnType<typeof getSessionConfiguration>>
@@ -1868,11 +1933,13 @@ export class PiAcpAgent {
           opts.onAvailableCommands(availableCommands)
         }
       } catch (error) {
-        if (session.isUnavailable()) {
-          session.dispose({ expected: false })
-          if (this.sessions.evictIfCurrent(params.sessionId, session)) {
-            this.sessionSystemPrompts.delete(params.sessionId)
-          }
+        if (session.isUnavailable()) session.dispose({ expected: false })
+        if (
+          (session === createdSession || session.isUnavailable()) &&
+          this.sessions.evictIfCurrent(params.sessionId, session)
+        ) {
+          this.sessionSystemPrompts.delete(params.sessionId)
+          this.sessionMcpServers.delete(params.sessionId)
         }
         throw error
       }

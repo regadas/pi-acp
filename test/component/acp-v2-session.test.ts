@@ -711,7 +711,7 @@ test('v2 set_config_option maps id values and rejects boolean values for select 
   }
 })
 
-test('v2 session/new rejects non-empty mcpServers exactly as v1 does', async () => {
+test('v2 session/new bridges valid mcpServers and rejects invalid ones with -32602', async () => {
   const proc = patchSpawn(fakeState('v2-sess-mcp'))
   const { conn } = connectV2()
   try {
@@ -721,20 +721,22 @@ test('v2 session/new rejects non-empty mcpServers exactly as v1 does', async () 
         withTimeout(
           conn.agent.request(v2.methods.agent.session.new, {
             cwd: TEST_CWD,
-            mcpServers: [{ type: 'stdio', name: 'github', command: 'github-mcp-server', args: [] }]
+            mcpServers: [{ type: 'stdio', name: 'bad name!', command: '/usr/bin/mcp', args: [] }]
           }),
-          'mcp session/new'
+          'invalid mcp session/new'
         ),
-      (err: unknown) => {
-        const error = err as { code?: number; message?: string; data?: { reason?: string } }
-        assert.equal(error.code, -32602)
-        assert.equal(error.data?.reason, 'MCP_SERVERS_UNSUPPORTED')
-        assert.match(String(error.message), /does not bridge client-provided MCP servers/)
-        assert.match(String(error.message), /Remove mcpServers/)
-        return true
-      }
+      (err: unknown) => (err as { code?: number }).code === -32602
     )
     assert.equal(proc.prompts.length, 0, 'no pi work may start for a rejected request')
+
+    const created = await withTimeout(
+      conn.agent.request(v2.methods.agent.session.new, {
+        cwd: TEST_CWD,
+        mcpServers: [{ type: 'stdio', name: 'github', command: '/usr/bin/github-mcp-server', args: [] }]
+      }),
+      'valid mcp session/new'
+    )
+    assert.equal(created.sessionId, 'v2-sess-mcp')
   } finally {
     conn.close()
     proc.restore()
@@ -2473,7 +2475,7 @@ test('v2 validation-rejected resume does not split live currentMessage or drop b
           conn.agent.request(v2.methods.agent.session.resume, {
             sessionId: 'v2-val-rej',
             cwd: TEST_CWD,
-            mcpServers: [{ type: 'stdio', name: 'bad', command: 'bad', args: [] }],
+            mcpServers: [{ type: 'stdio', name: 'bad name!', command: '/usr/bin/bad', args: [] }],
             replayFrom: { type: 'start' }
           }),
           'mcpServers resume'

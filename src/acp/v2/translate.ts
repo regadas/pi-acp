@@ -226,6 +226,7 @@ export function toV2InitializeResponse(response: InitializeResponse): v2.Initial
     capabilities: {
       session: {
         prompt: { image: {}, embeddedContext: {} },
+        mcp: { stdio: {}, http: {}, acp: {} },
         delete: {},
         fork: {},
         additionalDirectories: {},
@@ -241,8 +242,8 @@ export function v1NewSessionRequest(params: v2.NewSessionRequest): NewSessionReq
   return {
     cwd: params.cwd,
     ...(params.additionalDirectories != null ? { additionalDirectories: params.additionalDirectories } : {}),
-    // v1 requires the list; v2 treats an omitted one as empty. Non-empty
-    // lists are rejected by the engine before any side effect.
+    // v1 requires the list; v2 treats an omitted one as empty. Entries are
+    // validated and bridged by the engine before any side effect.
     mcpServers: (params.mcpServers ?? []) as NewSessionRequest['mcpServers'],
     ...(params.systemPrompt != null ? { systemPrompt: params.systemPrompt as NewSessionRequest['systemPrompt'] } : {}),
     ...(params._meta != null ? { _meta: params._meta } : {})

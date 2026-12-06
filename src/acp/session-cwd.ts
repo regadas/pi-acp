@@ -122,8 +122,12 @@ export function sessionPathsEquivalent(left: string, right: string): boolean {
   return resolve(left) === resolve(right)
 }
 
+export function isPlatformAbsolutePath(path: string, flavor: PathFlavor = runtimePathFlavor()): boolean {
+  return pathApi(flavor).isAbsolute(path)
+}
+
 export function assertValidSessionCwd(cwd: string): void {
-  if (!pathApi(runtimePathFlavor()).isAbsolute(cwd)) {
+  if (!isPlatformAbsolutePath(cwd)) {
     throw RequestError.invalidParams(
       { reason: 'CWD_NOT_ABSOLUTE' },
       `cwd must be an absolute path: ${displayPath(cwd)}`

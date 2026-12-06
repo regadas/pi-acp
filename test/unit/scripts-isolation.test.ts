@@ -160,11 +160,12 @@ test('isolatedEnv scrubs inherited adapter-internal bridge keys', () => {
   const probe = [
     `import { isolatedEnv } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'scripts/isolated-env.mjs')).href)}`,
     "import { writeFileSync } from 'node:fs'",
-    `const env = isolatedEnv({ ...process.env, PI_ACP_WORKSPACE_ROOTS: '["/poisoned"]', PI_ACP_SYSTEM_PROMPT: '{"mode":"append","text":"poisoned"}' }, ` +
+    `const env = isolatedEnv({ ...process.env, PI_ACP_WORKSPACE_ROOTS: '["/poisoned"]', PI_ACP_SYSTEM_PROMPT: '{"mode":"append","text":"poisoned"}', PI_ACP_MCP_SERVERS_FILE: '/tmp/poisoned-mcp.json' }, ` +
       `{ home: '/h', workspace: '/w', acpDir: '/a', agentDir: '/g', root: '/r' })`,
     `writeFileSync(${JSON.stringify(observed)}, JSON.stringify({`,
     '  roots: env.PI_ACP_WORKSPACE_ROOTS ?? null,',
     '  systemPrompt: env.PI_ACP_SYSTEM_PROMPT ?? null,',
+    '  mcpServersFile: env.PI_ACP_MCP_SERVERS_FILE ?? null,',
     '  piCommand: env.PI_ACP_PI_COMMAND ?? null',
     '}))'
   ].join('\n')
@@ -173,6 +174,7 @@ test('isolatedEnv scrubs inherited adapter-internal bridge keys', () => {
       ...process.env,
       PI_ACP_WORKSPACE_ROOTS: '["/inherited/outer-root"]',
       PI_ACP_SYSTEM_PROMPT: '{"mode":"override","text":"inherited"}',
+      PI_ACP_MCP_SERVERS_FILE: '/tmp/inherited-mcp.json',
       PI_ACP_PI_COMMAND: '/bin/false'
     },
     encoding: 'utf8'
@@ -183,6 +185,7 @@ test('isolatedEnv scrubs inherited adapter-internal bridge keys', () => {
     assert.deepEqual(JSON.parse(readFileSync(observed, 'utf8')), {
       roots: null,
       systemPrompt: null,
+      mcpServersFile: null,
       piCommand: null
     })
   } finally {

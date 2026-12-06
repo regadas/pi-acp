@@ -61,6 +61,7 @@ test('router: a v2 initialize selects the v2 chain and its method set only', asy
   assert.deepEqual(response.capabilities, {
     session: {
       prompt: { image: {}, embeddedContext: {} },
+      mcp: { stdio: {}, http: {}, acp: {} },
       delete: {},
       fork: {},
       additionalDirectories: {},
@@ -112,7 +113,7 @@ test('router: a client asking for version 1 gets the unchanged v1 chain', async 
   assert.deepEqual(response.authMethods, [])
   assert.deepEqual(response.agentCapabilities, {
     loadSession: true,
-    mcpCapabilities: { http: false, sse: false },
+    mcpCapabilities: { http: true, sse: false, acp: true },
     promptCapabilities: { image: true, audio: false, embeddedContext: true },
     sessionCapabilities: {
       list: {},
