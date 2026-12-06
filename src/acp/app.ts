@@ -79,6 +79,7 @@ export function createPiAcpAgentApp(opts?: {
     .onRequest(methods.agent.session.load, ctx => getInitializedAgent().loadSession(ctx.params))
     .onRequest(methods.agent.session.list, ctx => getInitializedAgent().listSessions(ctx.params))
     .onRequest(methods.agent.session.resume, ctx => getInitializedAgent().resumeSession(ctx.params))
+    .onRequest(methods.agent.session.fork, ctx => getInitializedAgent().forkSession(ctx.params))
     .onRequest(methods.agent.session.close, ctx => getInitializedAgent().closeSession(ctx.params))
     .onRequest(methods.agent.session.delete, ctx => getInitializedAgent().deleteSession(ctx.params))
     .onRequest(methods.agent.session.status, ctx => getInitializedAgent().sessionStatus(ctx.params))

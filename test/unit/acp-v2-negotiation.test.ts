@@ -62,6 +62,7 @@ test('router: a v2 initialize selects the v2 chain and its method set only', asy
     session: {
       prompt: { image: {}, embeddedContext: {} },
       delete: {},
+      fork: {},
       additionalDirectories: {},
       systemPrompt: { mode: { override: {} } },
       title: {},
@@ -81,7 +82,6 @@ test('router: a v2 initialize selects the v2 chain and its method set only', asy
     'authenticate',
     'auth/login',
     'auth/status',
-    'session/fork',
     'session/options',
     'session/set_mode',
     'terminal/cancel'
@@ -117,6 +117,7 @@ test('router: a client asking for version 1 gets the unchanged v1 chain', async 
     sessionCapabilities: {
       list: {},
       resume: {},
+      fork: {},
       close: {},
       delete: {},
       additionalDirectories: {},

@@ -1,12 +1,25 @@
 import type { AuthMethod } from '@agentclientprotocol/sdk/unstable'
 import { RequestError } from '@agentclientprotocol/sdk/unstable'
 import type { AcpClient } from './client.js'
+import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
+import { stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
 import type { ClientSystemPrompt } from '../pi-rpc/client-system-prompt.js'
 import { piRecord } from '../pi-rpc/protocol.js'
 import { maybeAuthRequiredError } from './auth-required.js'
+import { sessionPathsEquivalent } from './session-cwd.js'
+import { forkPiSessionFile, toForkRequestError, unlinkIfPresent } from './session-fork.js'
+
+async function existingRegularFilesEquivalent(left: string, right: string): Promise<boolean> {
+  try {
+    const [leftStat, rightStat] = await Promise.all([stat(left), stat(right)])
+    return leftStat.isFile() && rightStat.isFile() && leftStat.dev === rightStat.dev && leftStat.ino === rightStat.ino
+  } catch {
+    return false
+  }
+}
 import { SessionStore } from './session-store.js'
 import { resolveSessionDirectory } from './session-repository.js'
 import { PiAcpSession } from './session.js'
@@ -52,6 +65,13 @@ export class SessionManager {
   // work is in flight even before it can see the process itself.
   private readonly pendingSpawns = new Set<Promise<void>>()
   private readonly pendingSpawnAborts = new Set<AbortController>()
+  // Non-spawn lifecycle operations (fork startup + deferred post-exit unlinks)
+  // that shutdown must drain before exiting so rollbacks never leak files.
+  private readonly pendingOps = new Set<Promise<void>>()
+  // Fork target sessionIds whose JSONL file may exist on disk before `getState`
+  // verification completes; fenced so concurrent load/resume/list/delete cannot
+  // observe or spawn a second writer against an unverified fork.
+  private readonly openingForks = new Map<string, Promise<void>>()
   // Children that have not exited yet, indexed by every identity through which
   // a later restore can reach the same persisted file: the sessionId it was
   // asked for, its session-file path, and (when pi reported a different
@@ -107,7 +127,8 @@ export class SessionManager {
       while (!timedOut) {
         const procs = [...this.owned].filter(proc => !handled.has(proc))
         const spawns = [...this.pendingSpawns].filter(spawn => !handled.has(spawn))
-        if (!procs.length && !spawns.length) return
+        const ops = [...this.pendingOps].filter(op => !handled.has(op))
+        if (!procs.length && !spawns.length && !ops.length) return
 
         // Children owned outside a registered session (in-flight create/restore,
         // failure cleanup, race losers) are signalled here; disposal is
@@ -117,8 +138,9 @@ export class SessionManager {
           proc.dispose()
         }
         for (const spawn of spawns) handled.add(spawn)
+        for (const op of ops) handled.add(op)
 
-        await Promise.race([Promise.all([...procs.map(proc => proc.whenTerminated()), ...spawns]), deadline])
+        await Promise.race([Promise.all([...procs.map(proc => proc.whenTerminated()), ...spawns, ...ops]), deadline])
       }
     } finally {
       if (timer) clearTimeout(timer)
@@ -428,6 +450,196 @@ export class SessionManager {
     return session
   }
 
+  trackPendingOp(op: Promise<unknown>): void {
+    const tracked = op.then(
+      () => undefined,
+      () => undefined
+    )
+    this.pendingOps.add(tracked)
+    void tracked.then(() => this.pendingOps.delete(tracked))
+  }
+
+  isForkOpening(sessionId: string): boolean {
+    return this.openingForks.has(sessionId)
+  }
+
+  async waitForOpeningFork(sessionId: string): Promise<void> {
+    const pending = this.openingForks.get(sessionId)
+    if (pending) await pending
+  }
+
+  openForked(
+    params: SessionCreateParams & {
+      sourceSessionId: string
+      sourceFile?: string
+      allowEmptySource?: boolean
+      targetDir: string
+      explicitTitle?: string
+      assertSourceActive?: () => void
+      terminationTimeoutMs?: number
+    }
+  ): Promise<{ session: PiAcpSession; sessionFile: string; initialState: unknown; releaseForkFence: () => void }> {
+    this.assertNotDisposed()
+    const sessionId = randomUUID()
+    const terminationTimeoutMs = params.terminationTimeoutMs ?? 5_000
+
+    let settleOpening!: () => void
+    const openingDone = new Promise<void>(resolve => {
+      settleOpening = resolve
+    })
+    this.openingForks.set(sessionId, openingDone)
+    let fenceReleased = false
+    const releaseForkFence = (): void => {
+      if (fenceReleased) return
+      fenceReleased = true
+      if (this.openingForks.get(sessionId) === openingDone) this.openingForks.delete(sessionId)
+      settleOpening()
+    }
+
+    const op = (async () => {
+      let sessionFile: string | undefined
+      let deferredFenceRelease = false
+      const retireAndUnlink = async (proc: PiRpcProcess, aliases: readonly string[] = []): Promise<void> => {
+        const fileToUnlink = sessionFile
+        this.retireProcess(sessionId, proc, [fileToUnlink ?? '', ...aliases])
+        if (!fileToUnlink) return
+        // Wait for process exit before unlinking so a late append can never
+        // recreate the file, and keep the fork fenced unless the file is gone.
+        deferredFenceRelease = true
+        const unlinkAfterExit = proc
+          .whenTerminated()
+          .then(
+            () => unlinkIfPresent(fileToUnlink),
+            () => unlinkIfPresent(fileToUnlink)
+          )
+          .then(removed => {
+            if (removed) releaseForkFence()
+          })
+        this.trackPendingOp(unlinkAfterExit)
+        let timer: NodeJS.Timeout | undefined
+        try {
+          await Promise.race([
+            unlinkAfterExit,
+            new Promise<void>(resolve => {
+              timer = setTimeout(resolve, terminationTimeoutMs)
+            })
+          ])
+        } finally {
+          if (timer) clearTimeout(timer)
+        }
+      }
+
+      try {
+        params.assertSourceActive?.()
+        const forked = await forkPiSessionFile({
+          sessionId,
+          sourceSessionId: params.sourceSessionId,
+          sourceFile: params.sourceFile,
+          allowEmptySource: params.allowEmptySource,
+          targetCwd: params.cwd,
+          targetDir: params.targetDir
+        })
+        sessionFile = forked.sessionFile
+
+        try {
+          params.assertSourceActive?.()
+          this.assertNotDisposed()
+        } catch (error) {
+          if (!(await unlinkIfPresent(sessionFile))) deferredFenceRelease = true
+          throw error
+        }
+
+        let proc: PiRpcProcess
+        try {
+          proc = await this.spawnOwned({
+            cwd: params.cwd,
+            sessionPath: sessionFile,
+            piCommand: params.piCommand,
+            ...(params.additionalDirectories?.length ? { additionalDirectories: params.additionalDirectories } : {}),
+            ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {})
+          })
+        } catch (error) {
+          if (!(await unlinkIfPresent(sessionFile))) deferredFenceRelease = true
+          throw error
+        }
+
+        if (this.disposed) {
+          await retireAndUnlink(proc)
+          throw RequestError.internalError({}, 'pi-acp session manager is disposed')
+        }
+
+        let state: unknown
+        try {
+          state = await proc.getState()
+        } catch (error) {
+          await retireAndUnlink(proc)
+          throw maybeAuthRequiredError(error, params.authMethods) ?? toForkRequestError(error)
+        }
+
+        if (this.disposed) {
+          await retireAndUnlink(proc)
+          throw RequestError.internalError({}, 'pi-acp session manager is disposed')
+        }
+
+        const reportedState = piRecord(state)
+        const reportedId = typeof reportedState.sessionId === 'string' ? reportedState.sessionId.trim() : ''
+        const rawReportedFile = typeof reportedState.sessionFile === 'string' ? reportedState.sessionFile : ''
+        const hasReportedFile = rawReportedFile.trim().length > 0
+        const fileVerified = hasReportedFile && (await existingRegularFilesEquivalent(rawReportedFile, sessionFile))
+        if (reportedId !== sessionId || !fileVerified) {
+          const extraAliases = [reportedId, rawReportedFile]
+          if (hasReportedFile && params.sourceFile && sessionPathsEquivalent(rawReportedFile, params.sourceFile)) {
+            extraAliases.push(params.sourceSessionId)
+          }
+          await retireAndUnlink(proc, extraAliases)
+          throw RequestError.internalError({}, 'pi did not open the forked session file')
+        }
+
+        try {
+          params.assertSourceActive?.()
+        } catch (error) {
+          await retireAndUnlink(proc)
+          throw error
+        }
+
+        try {
+          this.store.upsert({
+            sessionId,
+            cwd: params.cwd,
+            sessionFile,
+            additionalDirectories: params.additionalDirectories ?? [],
+            ...(params.explicitTitle ? { explicitTitle: params.explicitTitle } : {})
+          })
+        } catch (error) {
+          await retireAndUnlink(proc)
+          throw toForkRequestError(error)
+        }
+
+        let session: PiAcpSession
+        try {
+          session = this.buildSession(sessionId, params, proc)
+        } catch (error) {
+          try {
+            this.store.delete(sessionId)
+          } catch {
+            // Best-effort store rollback on session construction failure.
+          }
+          await retireAndUnlink(proc)
+          throw toForkRequestError(error)
+        }
+
+        this.sessions.set(sessionId, session)
+        return { session, sessionFile, initialState: state, releaseForkFence }
+      } catch (error) {
+        if (!deferredFenceRelease) releaseForkFence()
+        throw toForkRequestError(error)
+      }
+    })()
+
+    this.trackPendingOp(op)
+    return op
+  }
+
   get(sessionId: string): PiAcpSession {
     const session = this.maybeGet(sessionId)
     if (!session) throw RequestError.resourceNotFound(sessionId)
@@ -450,6 +662,10 @@ export class SessionManager {
       // disposed) even when registration is refused.
       this.retireProcess(sessionId, params.proc)
       throw RequestError.internalError({}, 'pi-acp session manager is disposed')
+    }
+    if (this.openingForks.has(sessionId)) {
+      this.retireProcess(sessionId, params.proc)
+      throw RequestError.resourceNotFound(sessionId)
     }
 
     const existing = this.maybeGet(sessionId)

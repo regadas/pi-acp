@@ -5,6 +5,8 @@ import type { AcpSessionUpdate } from '../client.js'
 import type {
   AvailableCommand,
   ContentBlock,
+  ForkSessionRequest,
+  ForkSessionResponse,
   InitializeRequest,
   InitializeResponse,
   ListSessionsResponse,
@@ -225,6 +227,7 @@ export function toV2InitializeResponse(response: InitializeResponse): v2.Initial
       session: {
         prompt: { image: {}, embeddedContext: {} },
         delete: {},
+        fork: {},
         additionalDirectories: {},
         systemPrompt: SYSTEM_PROMPT_CAPABILITY,
         title: {},
@@ -257,6 +260,19 @@ export function toV2NewSessionResponse(
     ...(response._meta != null ? { _meta: response._meta } : {})
   }
 }
+
+export function v1ForkSessionRequest(params: v2.ForkSessionRequest): ForkSessionRequest {
+  return {
+    ...v1NewSessionRequest(params),
+    sessionId: params.sessionId,
+    ...(params.cursorId != null ? { cursorId: params.cursorId } : {})
+  }
+}
+
+export const toV2ForkSessionResponse: (
+  response: ForkSessionResponse,
+  availableCommands?: readonly AvailableCommand[]
+) => v2.ForkSessionResponse = toV2NewSessionResponse
 
 /**
  * The v1 request a v2 `session/resume` means. v2 replays only when

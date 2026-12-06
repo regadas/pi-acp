@@ -56,6 +56,7 @@ test('app wiring: initialize advertises exactly the implemented capabilities', a
   assert.deepEqual(res.agentCapabilities?.sessionCapabilities, {
     list: {},
     resume: {},
+    fork: {},
     close: {},
     delete: {},
     additionalDirectories: {},
@@ -71,7 +72,7 @@ test('app wiring: unimplemented ACP methods are not registered', async () => {
 
   // `session/set_mode` included: pi thinking levels are exposed exclusively
   // through the standard `thought_level` session config option.
-  for (const method of ['session/fork', 'logout', 'providers/list', 'nes/start', 'session/set_mode']) {
+  for (const method of ['logout', 'providers/list', 'nes/start', 'session/set_mode']) {
     await assert.rejects(
       () => conn.agent.request(method, { sessionId: 'x', cwd: '/tmp' }),
       (err: unknown) => (err as RequestError).code === -32601,
@@ -246,9 +247,13 @@ test('app wiring: advertised session lifecycle methods are registered and routed
   assert.deepEqual(await conn.agent.request(methods.agent.session.close, { sessionId: 'unknown' }), {})
   assert.deepEqual(await conn.agent.request(methods.agent.session.delete, { sessionId: 'unknown' }), {})
 
-  // resume of an unknown session fails with resource-not-found, not method-not-found.
+  // resume and fork of an unknown session fail with resource-not-found, not method-not-found.
   await assert.rejects(
     () => conn.agent.request(methods.agent.session.resume, { sessionId: 'unknown', cwd: '/tmp', mcpServers: [] }),
+    (err: unknown) => (err as RequestError).code === -32002
+  )
+  await assert.rejects(
+    () => conn.agent.request(methods.agent.session.fork, { sessionId: 'unknown', cwd: '/tmp', mcpServers: [] }),
     (err: unknown) => (err as RequestError).code === -32002
   )
 

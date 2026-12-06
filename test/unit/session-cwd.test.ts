@@ -3,7 +3,12 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assertValidSessionCwd, normalizeCwdForComparison, sessionCwdsEquivalent } from '../../src/acp/session-cwd.js'
+import {
+  assertValidSessionCwd,
+  normalizeCwdForComparison,
+  sessionCwdsEquivalent,
+  sessionPathsEquivalent
+} from '../../src/acp/session-cwd.js'
 
 function expectInvalidCwd(reason: string): (error: unknown) => boolean {
   return error => {
@@ -152,5 +157,28 @@ test(
     } finally {
       realpathSync.native = originalNative
     }
+  }
+)
+
+test(
+  'sessionPathsEquivalent returns false when one path exists and the other is a missing symlink/.. alias',
+  { skip: process.platform === 'win32' },
+  () => {
+    const root = mkdtempSync(join(tmpdir(), 'pi-acp-path-equiv-'))
+    const workspace = join(root, 'workspace')
+    const other = join(root, 'other')
+    mkdirSync(workspace, { recursive: true })
+    mkdirSync(join(other, 'nested'), { recursive: true })
+    symlinkSync(join(other, 'nested'), join(workspace, 'link'))
+
+    const existingFile = join(workspace, 'session.jsonl')
+    writeFileSync(existingFile, '{}\n', 'utf8')
+    // Lexically resolves to workspace/session.jsonl, but physically points to
+    // other/session.jsonl which does not exist.
+    const missingAlias = `${workspace}/link/../session.jsonl`
+
+    assert.equal(sessionPathsEquivalent(existingFile, missingAlias), false)
+    assert.equal(sessionPathsEquivalent(missingAlias, existingFile), false)
+    assert.equal(sessionPathsEquivalent(existingFile, realpathSync(existingFile)), true)
   }
 )

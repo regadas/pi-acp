@@ -2,7 +2,7 @@ import test, { beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import { ndJsonStream } from '@agentclientprotocol/sdk/unstable'
 import { PiRpcProcess, PiRpcRequestTimeoutError } from '../../src/pi-rpc/process.js'
@@ -4765,6 +4765,117 @@ test('v2 session/new and session/resume forward systemPrompt, reject invalid bef
     assert.equal(spawnCalls.length, 3)
     assert.deepEqual(spawnCalls[2]?.systemPrompt, { mode: 'append', text: 'Be terse.' })
     assert.equal(received('replay_complete').length, 1)
+  } finally {
+    conn.close()
+    ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = originalSpawn
+  }
+})
+
+test('v2 session/fork returns sessionId, configOptions, and availableCommands, leaves source untouched, and rejects cursorId', async () => {
+  const sourceId = 'v2-fork-source'
+  const worktreeCwd = mkdtempSync(join(tmpdir(), 'pi-acp-v2-fork-cwd-'))
+  const sourceFile = join(mkdtempSync(join(tmpdir(), 'pi-acp-v2-fork-src-')), `${sourceId}.jsonl`)
+  writeFileSync(
+    sourceFile,
+    [
+      JSON.stringify({ type: 'session', version: 3, id: sourceId, cwd: TEST_CWD }),
+      JSON.stringify({
+        type: 'message',
+        id: 'u1',
+        timestamp: '2026-10-16T00:00:00.000Z',
+        message: { role: 'user', content: 'from source' }
+      })
+    ].join('\n') + '\n'
+  )
+
+  const spawnCalls: Array<{ cwd: string; sessionPath?: string }> = []
+  const spawnedProcs: FakePiRpcProcess[] = []
+  const originalSpawn = PiRpcProcess.spawn
+  ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = async (params: { cwd: string; sessionPath?: string }) => {
+    spawnCalls.push(params)
+    const proc = new FakePiRpcProcess()
+    proc.terminateOnDispose = true
+    proc.availableThinkingLevels = ['low', 'medium', 'high']
+    const sessionId = params.sessionPath
+      ? basename(params.sessionPath)
+          .replace(/^[^_]+_/, '')
+          .replace(/\.jsonl$/, '')
+      : sourceId
+    proc.state = {
+      sessionId,
+      sessionFile: params.sessionPath ?? sourceFile,
+      model: { provider: 'test', id: 'model', reasoning: true },
+      thinkingLevel: 'medium'
+    }
+    spawnedProcs.push(proc)
+    return proc
+  }
+
+  const { conn, received } = connectV2()
+  try {
+    await initialize(conn)
+
+    const created = await withTimeout(
+      conn.agent.request(v2.methods.agent.session.new, { cwd: TEST_CWD }),
+      'v2 session/new'
+    )
+    assert.equal(created.sessionId, sourceId)
+
+    // Reject non-null cursorId with -32602 without spawning or touching the live source.
+    await assert.rejects(
+      () =>
+        withTimeout(
+          conn.agent.request(v2.methods.agent.session.fork, {
+            sessionId: sourceId,
+            cwd: worktreeCwd,
+            cursorId: 'cursor-1'
+          }),
+          'v2 session/fork with cursorId'
+        ),
+      (err: unknown) => (err as { code?: number }).code === -32602
+    )
+    assert.equal(spawnCalls.length, 1)
+    assert.equal(spawnedProcs[0]!.disposeCount, 0)
+
+    // Whole-session fork into a new cwd returns { sessionId, configOptions, availableCommands }.
+    const forked = await withTimeout(
+      conn.agent.request(v2.methods.agent.session.fork, {
+        sessionId: sourceId,
+        cwd: worktreeCwd
+      }),
+      'v2 session/fork'
+    )
+    assert.ok(forked.sessionId && forked.sessionId !== sourceId)
+    assert.ok(forked.configOptions?.some(option => option.configId === 'model'))
+    assert.ok(
+      forked.configOptions?.every(option => !('id' in option)),
+      'v2 configOptions use configId, not v1 id'
+    )
+    assert.ok((forked.availableCommands?.length ?? 0) > 0, 'v2 session/fork returns initial availableCommands')
+    assert.ok(forked.availableCommands?.every(command => command.type === 'command'))
+
+    // Source session stays live and untouched; forked session is open and independent.
+    assert.equal(spawnCalls.length, 2)
+    assert.equal(spawnCalls[1]!.cwd, worktreeCwd)
+    assert.ok(spawnCalls[1]!.sessionPath && spawnCalls[1]!.sessionPath !== sourceFile)
+    assert.equal(spawnedProcs[0]!.disposeCount, 0)
+    assert.equal(
+      (await withTimeout(conn.agent.request(v2.methods.agent.session.status, { sessionId: sourceId }), 'status src'))
+        .status,
+      'open'
+    )
+    assert.equal(
+      (
+        await withTimeout(
+          conn.agent.request(v2.methods.agent.session.status, { sessionId: forked.sessionId }),
+          'status fork'
+        )
+      ).status,
+      'open'
+    )
+    // Setup suppresses duplicate immediate available_commands_update notifications.
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(received('available_commands_update').length, 0)
   } finally {
     conn.close()
     ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = originalSpawn

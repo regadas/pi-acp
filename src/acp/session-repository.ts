@@ -1,4 +1,4 @@
-import { createReadStream, existsSync, type Stats } from 'node:fs'
+import { constants, createReadStream, existsSync, type Stats } from 'node:fs'
 import { open, readdir, stat, unlink } from 'node:fs/promises'
 import { join, isAbsolute, resolve } from 'node:path'
 import { homedir } from 'node:os'
@@ -65,10 +65,22 @@ export function resolveSessionDirectory(
   return { path: defaultSessionDirectory(cwd, agentDir), custom: false }
 }
 
-async function readHeaderLine(path: string): Promise<string | null> {
+type HeaderReadResult = { status: 'missing' } | { status: 'oversized' } | { status: 'ok'; line: string }
+
+function headerError(code: string, message: string): NodeJS.ErrnoException {
+  const error = new Error(message) as NodeJS.ErrnoException
+  error.code = code
+  return error
+}
+
+async function readHeaderLine(path: string): Promise<HeaderReadResult> {
   let handle
   try {
-    handle = await open(path, 'r')
+    // O_NONBLOCK prevents hanging on FIFOs before the regular-file check below.
+    handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+    if (!(await handle.stat()).isFile()) {
+      throw headerError('ENOTREG', 'Session file is not a regular file')
+    }
     const chunks: Buffer[] = []
     let length = 0
     while (length < HEADER_LIMIT) {
@@ -79,14 +91,14 @@ async function readHeaderLine(path: string): Promise<string | null> {
       const newline = chunk.indexOf(0x0a)
       chunks.push(newline < 0 ? chunk : chunk.subarray(0, newline))
       if (newline >= 0) {
-        return (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)).toString('utf8')
+        return { status: 'ok', line: (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)).toString('utf8') }
       }
       length += bytesRead
     }
-    if (length >= HEADER_LIMIT) return null
-    return (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, length)).toString('utf8')
+    if (length >= HEADER_LIMIT) return { status: 'oversized' }
+    return { status: 'ok', line: (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, length)).toString('utf8') }
   } catch (error) {
-    if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return null
+    if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return { status: 'missing' }
     throw error
   } finally {
     await handle?.close().catch(() => {})
@@ -96,26 +108,51 @@ async function readHeaderLine(path: string): Promise<string | null> {
 async function validatedHeader(
   path: string,
   requestedId?: string,
-  strictRead = false
+  strictRead = false,
+  strictMalformed = false
 ): Promise<{ sessionId: string; cwd: string } | null> {
-  let head: string | null
+  let result: HeaderReadResult
   try {
-    head = await readHeaderLine(path)
+    result = await readHeaderLine(path)
   } catch (error) {
     rethrowResourceExhaustion(error)
     if (strictRead) throw error
     return null
   }
-  if (!head) return null
-  try {
-    const value = JSON.parse(head.trim()) as Record<string, unknown>
-    if (value.type !== 'session' || typeof value.id !== 'string' || typeof value.cwd !== 'string' || !value.cwd)
-      return null
-    if (requestedId !== undefined && value.id !== requestedId) return null
-    return { sessionId: value.id, cwd: value.cwd }
-  } catch {
+  if (result.status === 'missing') return null
+  if (result.status === 'oversized') {
+    if (strictMalformed) throw headerError('EMALFORMED', 'Session file header exceeds maximum size')
     return null
   }
+  const trimmed = result.line.trim()
+  if (!trimmed) {
+    if (strictMalformed) throw headerError('EMALFORMED', 'Session file is empty or missing header')
+    return null
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    if (strictMalformed) throw headerError('EMALFORMED', 'Session file header is not valid JSON')
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (strictMalformed) throw headerError('EMALFORMED', 'Session file header must be a JSON object')
+    return null
+  }
+  const value = parsed as Record<string, unknown>
+  if (
+    value.type !== 'session' ||
+    typeof value.id !== 'string' ||
+    !value.id.trim() ||
+    typeof value.cwd !== 'string' ||
+    !value.cwd
+  ) {
+    if (strictMalformed) throw headerError('EMALFORMED', 'Session file header is malformed')
+    return null
+  }
+  if (requestedId !== undefined && value.id !== requestedId) return null
+  return { sessionId: value.id, cwd: value.cwd }
 }
 
 function userMessageTitle(value: Record<string, unknown>): string | null {
@@ -303,7 +340,8 @@ export class SessionRepository {
   constructor(
     readonly store = new SessionStore(),
     private readonly env: NodeJS.ProcessEnv = process.env,
-    private readonly agentDir = getAgentDir()
+    private readonly agentDir = getAgentDir(),
+    private readonly isIgnored: (sessionId: string) => boolean = () => false
   ) {}
 
   // Scan results keyed by stat identity (size + mtimeMs): an unchanged file
@@ -365,7 +403,12 @@ export class SessionRepository {
     return this.store.get(sessionId)
   }
 
-  private async matchingRecords(sessionId: string, cwd?: string, strictRead = false): Promise<SessionRecord[]> {
+  private async matchingRecords(
+    sessionId: string,
+    cwd?: string,
+    strictRead = false,
+    includeDefaultRoot = false
+  ): Promise<SessionRecord[]> {
     const stored = this.store.get(sessionId)
     const paths = new Set<string>()
     const roots = new Set<string>()
@@ -374,6 +417,7 @@ export class SessionRepository {
       addStoredDiscoveryRoot(roots, stored, this.env, this.agentDir)
     }
     if (cwd || !stored) roots.add(sessionDiscoveryRoot(cwd ?? process.cwd(), this.env, this.agentDir))
+    if (includeDefaultRoot) roots.add(join(this.agentDir, 'sessions'))
     for (const root of roots) for (const file of await jsonlFiles(root)) paths.add(file)
 
     const files = [...paths]
@@ -387,6 +431,7 @@ export class SessionRepository {
   }
 
   async find(sessionId: string, cwd?: string): Promise<SessionRecord | null> {
+    if (this.isIgnored(sessionId)) return null
     const stored = this.store.get(sessionId)
     // Custom stores are test/embedder seams; the production SessionStore is
     // always validated against the exact JSONL header before use.
@@ -396,6 +441,7 @@ export class SessionRepository {
     if (stored) {
       const header = await validatedHeader(stored.sessionFile, sessionId)
       if (header) {
+        if (this.isIgnored(sessionId)) return null
         if (stored.cwd !== header.cwd) {
           this.store.upsert({ sessionId: header.sessionId, cwd: header.cwd, sessionFile: stored.sessionFile })
         }
@@ -413,7 +459,7 @@ export class SessionRepository {
     for (const candidate of await this.matchingRecords(sessionId, cwd)) {
       if (!newest || isNewer(candidate, newest)) newest = candidate
     }
-    if (!newest) return null
+    if (!newest || this.isIgnored(sessionId)) return null
     this.store.upsert({ sessionId: newest.sessionId, cwd: newest.cwd, sessionFile: newest.sessionFile })
     // Discovery (re)established the mapping; the roots and explicit title
     // recorded for this session identity survive the refresh.
@@ -431,14 +477,20 @@ export class SessionRepository {
    * `store.upsert` or `store.delete`. Genuine store corruption or mapped-file
    * I/O errors propagate instead of degrading silently.
    */
-  async findReadOnly(sessionId: string, cwd?: string): Promise<SessionRecord | null> {
+  async findReadOnly(
+    sessionId: string,
+    cwd?: string,
+    opts?: { strictMalformedMapped?: boolean; includeDefaultRoot?: boolean }
+  ): Promise<SessionRecord | null> {
+    if (this.isIgnored(sessionId)) return null
     const stored = this.store.get(sessionId)
     if (stored && !(this.store instanceof SessionStore)) {
       return { ...stored, title: stored.explicitTitle ?? null, updatedAt: stored.updatedAt ?? null }
     }
     if (stored) {
-      const header = await validatedHeader(stored.sessionFile, sessionId, true)
+      const header = await validatedHeader(stored.sessionFile, sessionId, true, opts?.strictMalformedMapped ?? false)
       if (header) {
+        if (this.isIgnored(sessionId)) return null
         return {
           ...header,
           title: stored.explicitTitle ?? null,
@@ -450,10 +502,10 @@ export class SessionRepository {
     }
 
     let newest: SessionRecord | null = null
-    for (const candidate of await this.matchingRecords(sessionId, cwd)) {
+    for (const candidate of await this.matchingRecords(sessionId, cwd, false, opts?.includeDefaultRoot ?? false)) {
       if (!newest || isNewer(candidate, newest)) newest = candidate
     }
-    if (!newest) return null
+    if (!newest || this.isIgnored(sessionId)) return null
     return {
       ...newest,
       title: stored?.explicitTitle ?? newest.title,
@@ -495,6 +547,7 @@ export class SessionRepository {
     const mappedSessions = new Map<string, StoredSession>()
     const roots = new Set([discoveryRoot(cwd ?? process.cwd())])
     for (const stored of await this.store.list()) {
+      if (this.isIgnored(stored.sessionId)) continue
       paths.add(stored.sessionFile)
       mappedSessions.set(stored.sessionId, stored)
       addStoredDiscoveryRoot(roots, stored, this.env, this.agentDir, discoveryRoot(stored.cwd))
@@ -513,7 +566,7 @@ export class SessionRepository {
     const scopedIds = new Set<string>()
     for (const [index, path] of pathList.entries()) {
       const header = validatedHeaders[index]!
-      if (!header) continue
+      if (!header || this.isIgnored(header.sessionId)) continue
       headers.set(path, header)
       if (inScope(header.cwd)) scopedIds.add(header.sessionId)
     }
@@ -548,6 +601,10 @@ export class SessionRepository {
       if (!previous || isNewer(record, previous)) byId.set(record.sessionId, record)
     }
     for (const [sessionId, record] of byId) {
+      if (this.isIgnored(sessionId)) {
+        byId.delete(sessionId)
+        continue
+      }
       let selected = record
       let mapped = mappedSessions.get(sessionId)
       let stored = this.store.get(sessionId)
@@ -557,7 +614,7 @@ export class SessionRepository {
         selected = (await project(stored.sessionFile, sessionId, undefined, false, this.scanMetadataCached)) ?? selected
         stored = this.store.get(sessionId)
       }
-      if (!existsSync(selected.sessionFile)) {
+      if (!existsSync(selected.sessionFile) || this.isIgnored(sessionId)) {
         // A concurrent delete unlinked the file and tombstoned the id after
         // discovery; the stale record must be neither returned nor re-mapped.
         byId.delete(sessionId)
@@ -577,7 +634,10 @@ export class SessionRepository {
   }
 
   async delete(sessionId: string): Promise<string | null> {
-    const records = await this.matchingRecords(sessionId, undefined, true)
+    let records = await this.matchingRecords(sessionId, undefined, true)
+    if (records.length === 0 && !this.store.get(sessionId)) {
+      records = await this.matchingRecords(sessionId, undefined, true, true)
+    }
     let newest: SessionRecord | null = null
     for (const record of records) {
       if (!newest || isNewer(record, newest)) newest = record

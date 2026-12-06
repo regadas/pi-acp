@@ -7,6 +7,8 @@ import {
   type CloseSessionResponse,
   type DeleteSessionRequest,
   type DeleteSessionResponse,
+  type ForkSessionRequest,
+  type ForkSessionResponse,
   type InitializeRequest,
   type InitializeResponse,
   type ListSessionsRequest,
@@ -47,8 +49,8 @@ import {
   piModelsList
 } from './session-config.js'
 import { SessionStore, SessionTombstonedError } from './session-store.js'
-import { SessionRepository } from './session-repository.js'
-import { PiRpcClosedError, PiRpcRequestTimeoutError } from '../pi-rpc/process.js'
+import { SessionRepository, resolveSessionDirectory } from './session-repository.js'
+import { PiRpcClosedError, PiRpcRequestTimeoutError, type PiRpcProcess } from '../pi-rpc/process.js'
 import { clientSystemPromptsEqual, type ClientSystemPrompt } from '../pi-rpc/client-system-prompt.js'
 import { SYSTEM_PROMPT_CAPABILITY, normalizeClientSystemPrompt } from './system-prompt.js'
 import { piRecord } from '../pi-rpc/protocol.js'
@@ -57,13 +59,14 @@ import { promptToPiMessage } from './translate/prompt.js'
 import { parseCommandArgs } from './slash-commands.js'
 import { toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
-import { assertValidSessionCwd, sessionCwdsEquivalent } from './session-cwd.js'
+import { assertValidSessionCwd, sessionCwdsEquivalent, sessionPathsEquivalent } from './session-cwd.js'
 import { toRequestError } from './session-errors.js'
+import { toForkRequestError, unlinkIfPresent } from './session-fork.js'
 import { normalizeExplicitTitle } from './session-title.js'
 import { normalizeAdditionalDirectories, workspaceRootsEquivalent } from './workspace-roots.js'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { AvailableCommand } from '@agentclientprotocol/sdk/unstable'
 
@@ -84,15 +87,6 @@ function assertNoMcpServers(mcpServers: readonly unknown[] | undefined): void {
       'Remove mcpServers from the session request. To use MCP tools with pi, configure them in pi itself ' +
       '(native mcp.json or an extension such as https://github.com/nicobailon/pi-mcp-adapter) instead.'
   )
-}
-
-function sessionPathsEquivalent(left: string, right: string): boolean {
-  if (resolve(left) === resolve(right)) return true
-  try {
-    return realpathSync(left) === realpathSync(right)
-  } catch {
-    return false
-  }
 }
 
 const BUILTIN_COMMAND_NAMES = new Set(builtinAvailableCommands().map(command => command.name))
@@ -187,6 +181,9 @@ export class PiAcpAgent {
   private readonly closeAdmissionGenerations = new Map<string, number>()
   private readonly activePrompts = new Map<string, Set<Promise<void>>>()
   private readonly activeLoads = new Map<string, Set<Promise<void>>>()
+  // Active fork operations keyed by source sessionId; session/delete drains
+  // these before unlinking the source JSONL file.
+  private readonly activeForkSources = new Map<string, Set<Promise<void>>>()
   /**
    * In-flight load-admission validations, awaited by committers so a
    * validating load's fences land first. Resolved (never rejected) and
@@ -278,25 +275,64 @@ export class PiAcpAgent {
     this.conn = conn
     this.store = store
     this.supportsDisplayTerminals = opts?.supportsDisplayTerminals ?? false
-    this.repository = new SessionRepository(store)
+    this.repository = new SessionRepository(store, process.env, undefined, id => this.isForkOpening(id))
     this.sessions = new SessionManager(store)
   }
 
-  private async cleanupFailedNewSession(sessionId: string): Promise<void> {
+  private async cleanupFailedNewSession(
+    sessionId: string,
+    knownSessionFile?: string,
+    proc?: PiRpcProcess,
+    onCleanupFinished?: () => void
+  ): Promise<void> {
     this.sessionSystemPrompts.delete(sessionId)
-    const aliases = this.knownSessionFiles(sessionId)
+    const liveProc =
+      proc ?? (typeof this.sessions.peek === 'function' ? this.sessions.peek(sessionId)?.proc : undefined)
+    const aliases = [
+      ...new Set([...this.knownSessionFiles(sessionId), ...(knownSessionFile ? [knownSessionFile] : [])])
+    ]
+    let deferredRelease = false
+    let cleanupRemovedFile = !knownSessionFile
     const cleanup = Promise.resolve()
       .then(async () => {
         this.sessions.close(sessionId)
-        await this.sessions.waitForRetiredProcesses([sessionId, ...aliases], this.replacementTerminationTimeoutMs)
-        if (aliases.length) await this.repository.delete(sessionId)
-        else this.repository.tombstone(sessionId)
+        try {
+          await this.sessions.waitForRetiredProcesses([sessionId, ...aliases], this.replacementTerminationTimeoutMs)
+          if (aliases.length) await this.repository.delete(sessionId)
+          else this.repository.tombstone(sessionId)
+          if (knownSessionFile) cleanupRemovedFile = await unlinkIfPresent(knownSessionFile)
+        } catch {
+          if (liveProc && knownSessionFile && typeof liveProc.whenTerminated === 'function') {
+            deferredRelease = true
+            const deferredUnlink = liveProc
+              .whenTerminated()
+              .then(
+                () => unlinkIfPresent(knownSessionFile),
+                () => unlinkIfPresent(knownSessionFile)
+              )
+              .then(removed => {
+                if (removed) onCleanupFinished?.()
+              })
+            if (typeof this.sessions.trackPendingOp === 'function') {
+              this.sessions.trackPendingOp(deferredUnlink)
+            }
+          }
+          try {
+            this.repository.tombstone(sessionId)
+          } catch {
+            // ignore
+          }
+        }
       })
       .finally(() => {
         if (this.deletingSessions.get(sessionId) === cleanup) this.deletingSessions.delete(sessionId)
         this.cleanupCancellationEpoch(sessionId)
+        if (!deferredRelease && cleanupRemovedFile) onCleanupFinished?.()
       })
     this.deletingSessions.set(sessionId, cleanup)
+    if (typeof this.sessions.trackPendingOp === 'function') {
+      this.sessions.trackPendingOp(cleanup)
+    }
     await cleanup.catch(() => {})
   }
 
@@ -372,6 +408,7 @@ export class PiAcpAgent {
       this.activePrompts.has(sessionId) ||
       this.activeLoads.has(sessionId) ||
       this.activeResumes.has(sessionId) ||
+      this.activeForkSources.has(sessionId) ||
       this.restoringSessions.has(sessionId) ||
       this.closingSessions.has(sessionId) ||
       this.deletingSessions.has(sessionId) ||
@@ -658,8 +695,15 @@ export class PiAcpAgent {
     }
   }
 
+  private isForkOpening(sessionId: string): boolean {
+    return typeof this.sessions.isForkOpening === 'function' && this.sessions.isForkOpening(sessionId)
+  }
+
   private async restoreSession(sessionId: string, opts?: SessionRestoreOpts): Promise<PiAcpSession> {
     this.assertNotDeleting(sessionId)
+    if (this.isForkOpening(sessionId)) {
+      throw RequestError.resourceNotFound(sessionId)
+    }
 
     // Additional workspace roots are child-start configuration. A caller that
     // supplies a replacement root list (load/resume) must not reuse a live
@@ -996,8 +1040,8 @@ export class PiAcpAgent {
         loadSession: true,
         // Client mcpServers are not bridged into pi's own MCP configuration
         // (pi-side mcp.json and extensions stay usable); non-empty mcpServers
-        // are rejected explicitly in session/new, session/load, and
-        // session/resume, and no MCP transport capability is advertised.
+        // are rejected explicitly in session/new, session/load, session/resume,
+        // and session/fork, and no MCP transport capability is advertised.
         mcpCapabilities: { http: false, sse: false },
         promptCapabilities: {
           image: true,
@@ -1007,6 +1051,7 @@ export class PiAcpAgent {
         sessionCapabilities: {
           list: {},
           resume: {},
+          fork: {},
           close: {},
           delete: {},
           additionalDirectories: {},
@@ -1018,14 +1063,8 @@ export class PiAcpAgent {
     }
   }
 
-  async newSession(params: NewSessionRequest, opts?: { onAvailableCommands?: (commands: AvailableCommand[]) => void }) {
-    assertNoMcpServers(params.mcpServers)
-    const systemPrompt = normalizeClientSystemPrompt(params.systemPrompt)
-    assertValidSessionCwd(params.cwd)
-    const additionalDirectories = normalizeAdditionalDirectories(params.cwd, params.additionalDirectories)
-
-    const session = await this.sessions.create({
-      cwd: params.cwd,
+  private sessionRuntimeOptions() {
+    return {
       conn: this.conn,
       piCommand: process.env.PI_ACP_PI_COMMAND,
       supportsTerminalOutputMeta: this.supportsTerminalOutputMeta,
@@ -1035,17 +1074,27 @@ export class PiAcpAgent {
       supportsNotices: this.supportsNotices,
       supportsBooleanConfigOptions: this.supportsBooleanConfigOptions,
       authMethods: this.authMethods,
-      supportsElicitationForm: this.supportsElicitationForm,
-      additionalDirectories,
-      systemPrompt
-    })
-    this.recordSessionSystemPrompt(session.sessionId, systemPrompt)
+      supportsElicitationForm: this.supportsElicitationForm
+    }
+  }
 
+  private async finalizeNewSession(
+    session: PiAcpSession,
+    opts?: {
+      onAvailableCommands?: (commands: AvailableCommand[]) => void
+      initialState?: unknown
+      knownSessionFile?: string
+      explicitTitle?: string
+      assertValid?: () => void
+      onCleanupFinished?: () => void
+    }
+  ) {
     let configOptions: Awaited<ReturnType<typeof getSessionConfiguration>>
     try {
-      // Fetch state + models once (parallel) to reduce startup latency.
+      const hasInitialState = opts !== undefined && 'initialState' in opts && opts.initialState !== undefined
+      // Fetch state (unless already verified by openForked) + models in parallel.
       const [stateResult, modelsResult] = await Promise.allSettled([
-        session.proc.getState(),
+        hasInitialState ? Promise.resolve(opts.initialState) : session.proc.getState(),
         session.proc.getAvailableModels()
       ])
 
@@ -1066,21 +1115,45 @@ export class PiAcpAgent {
         )
       }
 
+      const state = unwrap(stateResult)
       configOptions = await getSessionConfiguration(
         session.proc,
         {
-          state: unwrap(stateResult),
+          state,
           availableModels
         },
         { includeBoolean: this.supportsBooleanConfigOptions }
       )
       session.seedSessionConfiguration(configOptions)
 
+      if (opts?.explicitTitle) {
+        const reportedName = piRecord(state).sessionName
+        const currentLive =
+          typeof this.sessions.peek === 'function'
+            ? this.sessions.peek(session.sessionId)
+            : this.sessions.maybeGet(session.sessionId)
+        if (
+          reportedName !== opts.explicitTitle &&
+          !this.disposed &&
+          !session.isUnavailable() &&
+          currentLive === session
+        ) {
+          await session.mirrorExplicitTitleToPi(opts.explicitTitle)
+        }
+      }
+
       if (opts?.onAvailableCommands) {
         opts.onAvailableCommands(await this.resolveAvailableCommands(session, { throwIfUnavailable: true }))
       }
+
+      opts?.assertValid?.()
     } catch (error) {
-      await this.cleanupFailedNewSession(session.sessionId)
+      await this.cleanupFailedNewSession(
+        session.sessionId,
+        opts?.knownSessionFile,
+        session.proc,
+        opts?.onCleanupFinished
+      )
       throw error
     }
 
@@ -1091,11 +1164,135 @@ export class PiAcpAgent {
     }
 
     // Advertise slash commands (ACP: available_commands_update) after the
-    // session/new response has been delivered (skipped on v2, which returns
-    // initial commands directly in the response).
+    // session/new or session/fork response has been delivered (skipped on v2,
+    // which returns initial commands directly in the response).
     this.advertiseCommandsSoon(session, { skipCommands: Boolean(opts?.onAvailableCommands) })
 
     return response
+  }
+
+  async newSession(params: NewSessionRequest, opts?: { onAvailableCommands?: (commands: AvailableCommand[]) => void }) {
+    assertNoMcpServers(params.mcpServers)
+    const systemPrompt = normalizeClientSystemPrompt(params.systemPrompt)
+    assertValidSessionCwd(params.cwd)
+    const additionalDirectories = normalizeAdditionalDirectories(params.cwd, params.additionalDirectories)
+
+    const session = await this.sessions.create({
+      ...this.sessionRuntimeOptions(),
+      cwd: params.cwd,
+      additionalDirectories,
+      systemPrompt
+    })
+    this.recordSessionSystemPrompt(session.sessionId, systemPrompt)
+
+    return this.finalizeNewSession(session, opts)
+  }
+
+  async forkSession(
+    params: ForkSessionRequest,
+    opts?: { onAvailableCommands?: (commands: AvailableCommand[]) => void }
+  ): Promise<ForkSessionResponse> {
+    assertNoMcpServers(params.mcpServers)
+    const systemPrompt = normalizeClientSystemPrompt(params.systemPrompt)
+    if (params.cursorId != null) {
+      throw RequestError.invalidParams({ cursorId: params.cursorId }, 'Forking from a cursorId is not supported')
+    }
+    const sourceSessionId = typeof params?.sessionId === 'string' && params.sessionId.trim() ? params.sessionId : null
+    if (!sourceSessionId) {
+      throw RequestError.invalidParams({}, 'sessionId must be a non-empty string')
+    }
+    assertValidSessionCwd(params.cwd)
+    const additionalDirectories = normalizeAdditionalDirectories(params.cwd, params.additionalDirectories)
+
+    if (this.isForkOpening(sourceSessionId)) {
+      throw RequestError.sessionNotFound(sourceSessionId)
+    }
+
+    const assertSourceActive = (): void => {
+      this.assertNotDeleting(sourceSessionId)
+      let tombstoned: boolean
+      try {
+        tombstoned = typeof this.store.isTombstoned === 'function' && this.store.isTombstoned(sourceSessionId)
+      } catch (err) {
+        throw toForkRequestError(err)
+      }
+      if (tombstoned) throw RequestError.sessionNotFound(sourceSessionId)
+      if (this.disposed) throw RequestError.internalError({}, 'pi-acp agent is disposed')
+    }
+
+    assertSourceActive()
+
+    const forkOp = this.track(
+      this.activeForkSources,
+      sourceSessionId,
+      async () => {
+        assertSourceActive()
+
+        let sourceFile: string | undefined
+        let allowEmptySource = false
+        let explicitTitle: string | undefined
+        try {
+          const isLive = this.isSessionActivelyOpen(sourceSessionId)
+          const lookupOpts = { strictMalformedMapped: !isLive, includeDefaultRoot: true }
+          const source =
+            (await this.repository.findReadOnly(sourceSessionId, params.cwd, lookupOpts)) ??
+            (await this.repository.findReadOnly(sourceSessionId, undefined, lookupOpts))
+          const stored = typeof this.store.get === 'function' ? this.store.get(sourceSessionId) : undefined
+          explicitTitle = stored?.explicitTitle
+          if (source) {
+            sourceFile = source.sessionFile
+          } else if (this.isSessionActivelyOpen(sourceSessionId)) {
+            sourceFile = stored?.sessionFile
+            allowEmptySource = true
+          } else {
+            throw RequestError.sessionNotFound(sourceSessionId)
+          }
+        } catch (err) {
+          throw toForkRequestError(err)
+        }
+
+        assertSourceActive()
+
+        const { session, sessionFile, initialState, releaseForkFence } = await this.sessions.openForked({
+          ...this.sessionRuntimeOptions(),
+          sourceSessionId,
+          sourceFile,
+          allowEmptySource,
+          targetDir: resolveSessionDirectory(params.cwd).path,
+          cwd: params.cwd,
+          additionalDirectories,
+          systemPrompt,
+          explicitTitle,
+          assertSourceActive,
+          terminationTimeoutMs: this.replacementTerminationTimeoutMs
+        })
+
+        let cleanupOwnsFence = false
+        try {
+          this.recordSessionSystemPrompt(session.sessionId, systemPrompt)
+          if (explicitTitle) session.seedExplicitTitle(explicitTitle)
+          cleanupOwnsFence = true
+          const response = await this.finalizeNewSession(session, {
+            ...opts,
+            initialState,
+            knownSessionFile: sessionFile,
+            explicitTitle,
+            assertValid: assertSourceActive,
+            onCleanupFinished: releaseForkFence
+          })
+          releaseForkFence?.()
+          return response
+        } catch (error) {
+          if (!cleanupOwnsFence) releaseForkFence?.()
+          throw toForkRequestError(error)
+        }
+      },
+      { cleanupEpoch: false, chainedRemoval: true }
+    )
+    if (typeof this.sessions.trackPendingOp === 'function') {
+      this.sessions.trackPendingOp(forkOp)
+    }
+    return forkOp
   }
 
   async authenticate(params: AuthenticateRequest) {
@@ -1120,6 +1317,7 @@ export class PiAcpAgent {
    * so a live session's admission happens in the request's own tick.
    */
   hasLiveSession(sessionId: string): boolean {
+    if (this.isForkOpening(sessionId)) return false
     return this.sessions.maybeGet(sessionId) !== undefined
   }
 
@@ -1129,6 +1327,7 @@ export class PiAcpAgent {
    * itself stays authoritative for races.
    */
   async hasStoredSession(sessionId: string): Promise<boolean> {
+    if (this.isForkOpening(sessionId)) return false
     try {
       return (await this.findStoredSession(sessionId)) !== null
     } catch {
@@ -1370,7 +1569,7 @@ export class PiAcpAgent {
     }
 
     // No cursor (or a legacy numeric offset) discovers current sessions again.
-    const filtered = await this.repository.list(params.cwd ?? undefined)
+    const filtered = (await this.repository.list(params.cwd ?? undefined)).filter(s => !this.isForkOpening(s.sessionId))
     const sessions: SessionInfo[] = filtered.map(s => ({
       sessionId: s.sessionId,
       cwd: s.cwd,
@@ -1457,6 +1656,9 @@ export class PiAcpAgent {
     // flight owns the teardown, and one that acknowledged while this load sat
     // validating would otherwise admit a child after the acknowledged close.
     this.assertNotDeleting(params.sessionId)
+    if (this.isForkOpening(params.sessionId)) {
+      throw RequestError.resourceNotFound(params.sessionId)
+    }
     if (this.closingSessions.has(params.sessionId)) {
       throw RequestError.requestCancelled({}, `session is being closed: ${params.sessionId}`)
     }
@@ -1628,6 +1830,9 @@ export class PiAcpAgent {
     // delete already in flight owns the teardown, so a NEW resume fails
     // closed instead of spawning behind the acknowledged completion.
     this.assertNotDeleting(params.sessionId)
+    if (this.isForkOpening(params.sessionId)) {
+      throw RequestError.resourceNotFound(params.sessionId)
+    }
     if (this.closingSessions.has(params.sessionId)) {
       throw RequestError.requestCancelled({}, `session is being closed: ${params.sessionId}`)
     }
@@ -1707,9 +1912,19 @@ export class PiAcpAgent {
 
     const deleting = Promise.resolve()
       .then(async () => {
+        // Wait if a fork targeting this id is still opening before tearing down.
+        if (typeof this.sessions.waitForOpeningFork === 'function') {
+          await this.sessions.waitForOpeningFork(sessionId)
+        }
+
         // Close admission, cancel every prompt path, dispose at the normal
         // lifecycle point, and wait for the ACP responses to settle.
         await this.beginSessionClose(sessionId)
+
+        // Drain any in-flight forks reading this source before waiting on
+        // retired processes so any late-discovered retired fork child alias is
+        // awaited before unlinking.
+        await this.waitForActive(this.activeForkSources, sessionId)
 
         // pi appends to its session file by path, reopening it per write, so a
         // child that is still exiting recreates a file deleted underneath it as
@@ -1751,8 +1966,11 @@ export class PiAcpAgent {
   }
 
   private isSessionActivelyOpen(sessionId: string): boolean {
+    if (this.isForkOpening(sessionId)) return false
+    const live =
+      typeof this.sessions.peek === 'function' ? this.sessions.peek(sessionId) : this.sessions.maybeGet(sessionId)
     return (
-      this.sessions.peek(sessionId) !== undefined &&
+      live !== undefined &&
       !this.closingSessions.has(sessionId) &&
       !this.deletingSessions.has(sessionId) &&
       !this.activeLoads.has(sessionId)
@@ -1763,6 +1981,9 @@ export class PiAcpAgent {
     const sessionId = typeof params?.sessionId === 'string' && params.sessionId ? params.sessionId : null
     if (!sessionId) {
       throw RequestError.invalidParams({}, 'sessionId must be a non-empty string')
+    }
+    if (this.isForkOpening(sessionId)) {
+      throw RequestError.sessionNotFound(sessionId)
     }
 
     if (this.isSessionActivelyOpen(sessionId)) {
@@ -1825,6 +2046,9 @@ export class PiAcpAgent {
     const title = normalizeExplicitTitle(params?.title)
     if (!title) {
       throw RequestError.invalidParams({}, 'title must be a non-empty string')
+    }
+    if (this.isForkOpening(sessionId)) {
+      throw RequestError.sessionNotFound(sessionId)
     }
 
     this.assertNotDeleting(sessionId)

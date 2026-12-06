@@ -1,6 +1,6 @@
 import { RequestError } from '@agentclientprotocol/sdk/unstable'
 import { realpathSync, statSync, type Stats } from 'node:fs'
-import { posix, win32 } from 'node:path'
+import { posix, resolve, win32 } from 'node:path'
 
 export type PathFlavor = 'posix' | 'win32'
 
@@ -93,6 +93,33 @@ export function directoriesAlias(left: DirectoryKey, right: DirectoryKey): boole
 export function sessionCwdsEquivalent(left: string, right: string, flavor?: PathFlavor): boolean {
   if (flavor) return resolveCwdForComparison(left, flavor) === resolveCwdForComparison(right, flavor)
   return directoriesAlias(directoryKey(left), directoryKey(right))
+}
+
+function statOrNull(path: string): Stats | null {
+  try {
+    return statSync(path)
+  } catch {
+    return null
+  }
+}
+
+/** Two session file paths refer to the same physical file (or resolve identically when absent). */
+export function sessionPathsEquivalent(left: string, right: string): boolean {
+  if (left === right) return true
+  const leftStats = statOrNull(left)
+  const rightStats = statOrNull(right)
+  if ((leftStats === null) !== (rightStats === null)) return false
+  if (leftStats !== null && rightStats !== null) {
+    const leftId = identityFromStats(leftStats)
+    const rightId = identityFromStats(rightStats)
+    if (leftId !== null && rightId !== null) return leftId === rightId
+    try {
+      return realpathSync(left) === realpathSync(right)
+    } catch {
+      return false
+    }
+  }
+  return resolve(left) === resolve(right)
 }
 
 export function assertValidSessionCwd(cwd: string): void {

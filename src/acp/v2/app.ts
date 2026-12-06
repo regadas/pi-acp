@@ -5,11 +5,13 @@ import { PiAcpAgent } from '../agent.js'
 import { V2ClientConnection } from './client.js'
 import type { SessionStore } from '../session-store.js'
 import {
+  toV2ForkSessionResponse,
   toV2InitializeResponse,
   toV2ListSessionsResponse,
   toV2NewSessionResponse,
   toV2ResumeSessionResponse,
   toV2SetSessionConfigOptionResponse,
+  v1ForkSessionRequest,
   v1InitializeRequest,
   v1NewSessionRequest,
   v1PromptRequest,
@@ -186,6 +188,15 @@ export function createPiAcpV2AgentApp(opts?: {
         }
       })
       return toV2NewSessionResponse(response, availableCommands)
+    })
+    .onRequest(v2.methods.agent.session.fork, async ctx => {
+      let availableCommands: AvailableCommand[] | undefined
+      const response = await getInitializedAgent().forkSession(v1ForkSessionRequest(ctx.params), {
+        onAvailableCommands: commands => {
+          availableCommands = commands
+        }
+      })
+      return toV2ForkSessionResponse(response, availableCommands)
     })
     .onRequest(v2.methods.agent.session.list, async ctx =>
       toV2ListSessionsResponse(await getInitializedAgent().listSessions(ctx.params))

@@ -6,10 +6,12 @@ import {
   isTransparentUpdate,
   toV2AvailableCommands,
   toV2ConfigOptions,
+  toV2ForkSessionResponse,
   toV2InitializeResponse,
   toV2NewSessionResponse,
   toV2ResumeSessionResponse,
   toV2SessionUpdate,
+  v1ForkSessionRequest,
   v1InitializeRequest,
   v1NewSessionRequest,
   v1RestoreSessionRequest,
@@ -189,6 +191,7 @@ test('toV2InitializeResponse advertises title and status capabilities, and setup
   assert.deepEqual(init.capabilities?.session, {
     prompt: { image: {}, embeddedContext: {} },
     delete: {},
+    fork: {},
     additionalDirectories: {},
     systemPrompt: { mode: { override: {} } },
     title: {},
@@ -202,7 +205,11 @@ test('toV2InitializeResponse advertises title and status capabilities, and setup
   ])
   const resumed = toV2ResumeSessionResponse({}, commands)
   assert.deepEqual(resumed.availableCommands, created.availableCommands)
+  const forked = toV2ForkSessionResponse({ sessionId: 's2' }, commands)
+  assert.equal(forked.sessionId, 's2')
+  assert.deepEqual(forked.availableCommands, created.availableCommands)
   assert.equal(toV2NewSessionResponse({ sessionId: 's1' }, []).availableCommands, undefined)
+  assert.equal(toV2ForkSessionResponse({ sessionId: 's2' }, []).availableCommands, undefined)
 })
 
 test('v2 config option translation handles boolean options and boolean set_config_option requests', () => {
@@ -286,5 +293,35 @@ test('v1NewSessionRequest and v1RestoreSessionRequest forward systemPrompt when 
   assert.deepEqual(v1RestoreSessionRequest({ sessionId: 's1', cwd: '/tmp', systemPrompt: null }), {
     method: 'resume',
     request: { sessionId: 's1', cwd: '/tmp', mcpServers: [] }
+  })
+})
+
+test('v1ForkSessionRequest forwards sessionId, cwd, optional cursorId, additionalDirectories, mcpServers, systemPrompt, and _meta', () => {
+  const prompt = { mode: 'append' as const, content: [{ type: 'text' as const, text: 'Extra context.' }] }
+
+  assert.deepEqual(
+    v1ForkSessionRequest({
+      sessionId: 'src-1',
+      cwd: '/tmp/worktree',
+      cursorId: 'cur-1',
+      additionalDirectories: ['/tmp/extra'],
+      systemPrompt: prompt,
+      _meta: { traceId: 'abc' }
+    }),
+    {
+      sessionId: 'src-1',
+      cwd: '/tmp/worktree',
+      cursorId: 'cur-1',
+      additionalDirectories: ['/tmp/extra'],
+      mcpServers: [],
+      systemPrompt: prompt,
+      _meta: { traceId: 'abc' }
+    }
+  )
+
+  assert.deepEqual(v1ForkSessionRequest({ sessionId: 'src-1', cwd: '/tmp', cursorId: null, systemPrompt: null }), {
+    sessionId: 'src-1',
+    cwd: '/tmp',
+    mcpServers: []
   })
 })
