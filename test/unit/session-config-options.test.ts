@@ -331,3 +331,145 @@ test('PiAcpAgent: model switch refreshes advertised thinking levels for the new 
     'config refresh after a model change includes the new model levels (incl. max)'
   )
 })
+
+test('PiAcpAgent: boolean autocompact config option requires capability negotiation on v1, verifies writes, and rejects wrong types', async () => {
+  const makeFixture = () => {
+    const conn = new FakeAgentSideConnection()
+    const state = {
+      thinkingLevel: 'off',
+      autoCompactionEnabled: true as unknown,
+      model: { provider: 'test', id: 'plain', reasoning: false }
+    }
+    const calls: boolean[] = []
+    let applyToggle = true
+    const session = {
+      sessionId: 's1',
+      cwd: TEST_CWD,
+      ...fakeSessionConfigSync(conn),
+      proc: {
+        async getAvailableModels() {
+          return { models: [{ provider: 'test', id: 'plain', name: 'Plain' }] }
+        },
+        async getState() {
+          return state
+        },
+        async setAutoCompaction(enabled: boolean) {
+          calls.push(enabled)
+          if (applyToggle) state.autoCompactionEnabled = enabled
+        }
+      }
+    }
+    const agent = new PiAcpAgent(asAgentConn(conn))
+    ;(agent as any).sessions = new FakeSessions(session) as any
+    ;(agent as any).scheduleDeferred = () => {}
+    return {
+      conn,
+      state,
+      calls,
+      agent,
+      setApplyToggle: (v: boolean) => {
+        applyToggle = v
+      }
+    }
+  }
+
+  // Without clientCapabilities.session.configOptions.boolean, autocompact is omitted and rejected.
+  {
+    const { agent } = makeFixture()
+    await agent.initialize({ protocolVersion: 1, clientCapabilities: {} } as any)
+    const created = await agent.newSession({ cwd: TEST_CWD, mcpServers: [] } as any)
+    assert.equal(
+      created.configOptions?.some(o => o.id === 'autocompact'),
+      false,
+      'unnegotiated v1 client must not receive boolean autocompact option'
+    )
+    await assert.rejects(
+      () =>
+        agent.setSessionConfigOption({
+          sessionId: 's1',
+          configId: 'autocompact',
+          type: 'boolean',
+          value: false
+        } as any),
+      (err: unknown) => (err as { code?: number }).code === -32602
+    )
+  }
+
+  // With clientCapabilities.session.configOptions.boolean: {}, autocompact is advertised and writable.
+  {
+    const { conn, state, calls, agent, setApplyToggle } = makeFixture()
+    await agent.initialize({
+      protocolVersion: 1,
+      clientCapabilities: { session: { configOptions: { boolean: {} } } }
+    } as any)
+
+    const created = await agent.newSession({ cwd: TEST_CWD, mcpServers: [] } as any)
+    const autoOpt = created.configOptions?.find(o => o.id === 'autocompact')
+    assert.deepEqual(autoOpt, {
+      type: 'boolean',
+      id: 'autocompact',
+      name: 'Auto-compaction',
+      description: 'Automatically compact context when nearly full (persists to Pi settings)',
+      currentValue: true
+    })
+
+    const updated = await agent.setSessionConfigOption({
+      sessionId: 's1',
+      configId: 'autocompact',
+      type: 'boolean',
+      value: false
+    } as any)
+    assert.deepEqual(calls, [false])
+    assert.equal(updated.configOptions.find(o => o.id === 'autocompact')?.currentValue, false)
+    assert.equal(
+      conn.updates.some(
+        u =>
+          u.update.sessionUpdate === 'config_option_update' &&
+          u.update.configOptions.some(o => o.id === 'autocompact' && o.currentValue === false)
+      ),
+      true,
+      'emits config_option_update with updated autocompact value'
+    )
+
+    // Non-boolean value rejected with Invalid params.
+    await assert.rejects(
+      () => agent.setSessionConfigOption({ sessionId: 's1', configId: 'autocompact', value: 'false' } as any),
+      (err: unknown) => (err as { code?: number }).code === -32602
+    )
+
+    // Fails closed if Pi does not reflect the new autoCompactionEnabled state.
+    setApplyToggle(false)
+    await assert.rejects(
+      () =>
+        agent.setSessionConfigOption({
+          sessionId: 's1',
+          configId: 'autocompact',
+          type: 'boolean',
+          value: true
+        } as any),
+      (err: unknown) => (err as { code?: number }).code === -32603
+    )
+
+    // Non-boolean autoCompactionEnabled in Pi state omits the option instead of fabricating a value,
+    // and rejects writes with -32602 without calling setAutoCompaction.
+    state.autoCompactionEnabled = undefined
+    const callsBeforeOmitted = calls.length
+    const omitted = await agent.newSession({ cwd: TEST_CWD, mcpServers: [] } as any)
+    assert.equal(
+      omitted.configOptions?.some(o => o.id === 'autocompact'),
+      false,
+      'omits autocompact when Pi state does not report a boolean'
+    )
+    await assert.rejects(
+      () =>
+        agent.setSessionConfigOption({
+          sessionId: 's1',
+          configId: 'autocompact',
+          type: 'boolean',
+          value: false
+        } as any),
+      (err: unknown) => (err as { code?: number }).code === -32602
+    )
+    assert.equal(calls.length, callsBeforeOmitted, 'unadvertised autocompact must not call setAutoCompaction')
+  }
+})

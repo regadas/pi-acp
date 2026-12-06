@@ -17,6 +17,12 @@ type AdvertisedModel = {
 
 export const MODEL_CONFIG_ID = 'model'
 export const THOUGHT_LEVEL_CONFIG_ID = 'thought_level'
+export const AUTOCOMPACT_CONFIG_ID = 'autocompact'
+
+export type SessionConfigQueryOptions = {
+  /** Include boolean config options (negotiated on v1, baseline on v2). */
+  readonly includeBoolean?: boolean
+}
 
 /**
  * Values pi already handed the caller (e.g. the parallel newSession probes);
@@ -131,7 +137,8 @@ async function getThoughtLevelState(proc: PiRpcProcess, pre?: PrefetchedConfig):
 
 export async function getSessionConfiguration(
   proc: PiRpcProcess,
-  pre?: PrefetchedConfig
+  pre?: PrefetchedConfig,
+  opts?: SessionConfigQueryOptions
 ): Promise<SessionConfigOption[]> {
   // Missing prefetches are real RPC calls and failures propagate; only a
   // successful response with absent/unknown data may produce conservative
@@ -147,8 +154,11 @@ export async function getSessionConfiguration(
     getModelState(proc, prefetched),
     getThoughtLevelState(proc, { state: prefetched.state })
   ])
+  const reportedAutoCompact = piRecord(state).autoCompactionEnabled
+  const autoCompactionEnabled =
+    opts?.includeBoolean && typeof reportedAutoCompact === 'boolean' ? reportedAutoCompact : undefined
 
-  return buildConfigOptions({ models, thoughtLevel })
+  return buildConfigOptions({ models, thoughtLevel, autoCompactionEnabled })
 }
 
 function buildConfigOptions(state: {
@@ -157,6 +167,7 @@ function buildConfigOptions(state: {
     currentModelId: string
   } | null
   thoughtLevel: ThoughtLevelState
+  autoCompactionEnabled?: boolean
 }): SessionConfigOption[] {
   const configOptions: SessionConfigOption[] = [
     {
@@ -187,6 +198,16 @@ function buildConfigOptions(state: {
         name: model.name,
         description: model.description ?? null
       }))
+    })
+  }
+
+  if (state.autoCompactionEnabled !== undefined) {
+    configOptions.push({
+      type: 'boolean',
+      id: AUTOCOMPACT_CONFIG_ID,
+      name: 'Auto-compaction',
+      description: 'Automatically compact context when nearly full (persists to Pi settings)',
+      currentValue: state.autoCompactionEnabled
     })
   }
 
@@ -247,9 +268,10 @@ export async function emitConfigOptionsUpdate(
   sink: SessionUpdateSink,
   sessionId: string,
   proc: PiRpcProcess,
-  pre?: PrefetchedConfig
+  pre?: PrefetchedConfig,
+  opts?: SessionConfigQueryOptions
 ): Promise<SessionConfigOption[]> {
-  const configOptions = await getSessionConfiguration(proc, pre)
+  const configOptions = await getSessionConfiguration(proc, pre, opts)
 
   await sink.sendSessionUpdate({
     sessionId,
@@ -260,6 +282,51 @@ export async function emitConfigOptionsUpdate(
   })
 
   return configOptions
+}
+
+/**
+ * Apply auto-compaction state and verify it against pi's authoritative
+ * post-write state before success is reported. Rejects with `-32602` without
+ * writing when pi does not report a boolean `autoCompactionEnabled` (meaning
+ * the option was not advertised for this session). Note that pi persists this
+ * toggle in global settings.json. Returns the verified state for
+ * config-option publication.
+ */
+export async function applyAutoCompaction(proc: PiRpcProcess, enabled: boolean): Promise<unknown> {
+  let preState: unknown
+  try {
+    preState = await proc.getState()
+  } catch (e) {
+    throw RequestError.internalError(
+      {},
+      `Cannot verify auto-compaction support (get_state failed): ${String((e as Error)?.message ?? e)}`
+    )
+  }
+  if (typeof piRecord(preState).autoCompactionEnabled !== 'boolean') {
+    throw RequestError.invalidParams({}, `Unknown config option: ${AUTOCOMPACT_CONFIG_ID}`)
+  }
+
+  await proc.setAutoCompaction(enabled)
+
+  let state: unknown
+  try {
+    state = await proc.getState()
+  } catch (e) {
+    throw RequestError.internalError(
+      {},
+      `Could not verify auto-compaction after set_auto_compaction: ${String((e as Error)?.message ?? e)}`
+    )
+  }
+
+  const applied = piRecord(state).autoCompactionEnabled
+  if (applied !== enabled) {
+    throw RequestError.internalError(
+      {},
+      `pi did not apply auto-compaction=${String(enabled)} (current: ${typeof applied === 'boolean' ? String(applied) : 'unknown'})`
+    )
+  }
+
+  return state
 }
 
 /**

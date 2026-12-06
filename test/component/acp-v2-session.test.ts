@@ -661,7 +661,7 @@ test("v2: a rejected overlapping resume preserves the active replay's buffered f
   }
 })
 
-test('v2 set_config_option maps id values and rejects non-id values', async () => {
+test('v2 set_config_option maps id values and rejects boolean values for select options', async () => {
   const proc = patchSpawn(fakeState('v2-sess-config'))
   proc.availableThinkingLevels = ['low', 'medium', 'high']
   const { conn, received } = connectV2()
@@ -686,7 +686,7 @@ test('v2 set_config_option maps id values and rejects non-id values', async () =
     }
     assert.ok(update.configOptions.some(option => option.configId === 'model'))
 
-    // Only id values map: the adapter's options are selects.
+    // Select options like `model` still reject boolean values.
     await assert.rejects(
       () =>
         withTimeout(
@@ -4038,5 +4038,615 @@ test('v2 replay: autonomous delta emitted by winning session during restore setS
   } finally {
     conn.close()
     proc.restore()
+  }
+})
+
+test('v2 boolean autocompact config option is baseline, toggles via session/set_config_option, and syncs with /autocompact', async () => {
+  let state = {
+    ...fakeState('v2-autocompact'),
+    autoCompactionEnabled: true
+  }
+  const proc = patchSpawn(state)
+  proc.terminateOnDispose = true
+  proc.getState = async () => state
+  const setCalls: boolean[] = []
+  ;(proc as unknown as { setAutoCompaction: (enabled: boolean) => Promise<void> }).setAutoCompaction =
+    async enabled => {
+      setCalls.push(enabled)
+      state = { ...state, autoCompactionEnabled: enabled }
+    }
+
+  const { conn, received } = connectV2()
+  try {
+    await initialize(conn)
+    const created = await withTimeout(conn.agent.request(v2.methods.agent.session.new, { cwd: TEST_CWD }), 'new')
+    const autoOpt = created.configOptions?.find(o => o.configId === 'autocompact')
+    assert.deepEqual(autoOpt, {
+      type: 'boolean',
+      configId: 'autocompact',
+      name: 'Auto-compaction',
+      description: 'Automatically compact context when nearly full (persists to Pi settings)',
+      currentValue: true
+    })
+
+    const updated = await withTimeout(
+      conn.agent.request(v2.methods.agent.session.setConfigOption, {
+        sessionId: 'v2-autocompact',
+        configId: 'autocompact',
+        type: 'boolean',
+        value: false
+      }),
+      'set autocompact false'
+    )
+    assert.deepEqual(setCalls, [false])
+    assert.equal(updated.configOptions.find(o => o.configId === 'autocompact')?.currentValue, false)
+
+    // /autocompact on updates Pi and emits a matching config_option_update.
+    await withTimeout(
+      conn.agent.request(v2.methods.agent.session.prompt, {
+        sessionId: 'v2-autocompact',
+        prompt: [{ type: 'text', text: '/autocompact on' }]
+      }),
+      '/autocompact on'
+    )
+    assert.deepEqual(setCalls, [false, true])
+    const configUpdates = received('config_option_update').map(u => (u.update as v2.ConfigOptionUpdate).configOptions)
+    assert.ok(
+      configUpdates.some(opts => opts.some(o => o.configId === 'autocompact' && o.currentValue === true)),
+      '/autocompact must sync the boolean config option back to the client'
+    )
+
+    // Overlapping ACP set_config_option(false) and /autocompact on: hold ACP
+    // inside emitConfigOptionsUpdate (after verifying false, before seeding)
+    // while /autocompact on writes true and has its post-command sync deferred.
+    // endConfigurationMutation must reconcile so the client ends with Pi's
+    // final value (true), never a stale false.
+    let publishEntered!: () => void
+    let releasePublish!: () => void
+    const publishStarted = new Promise<void>(resolve => {
+      publishEntered = resolve
+    })
+    const publishGate = new Promise<void>(resolve => {
+      releasePublish = resolve
+    })
+    const origGetAvailableModels = proc.getAvailableModels.bind(proc)
+    let holdPublishOnce = true
+    proc.getAvailableModels = async () => {
+      if (holdPublishOnce) {
+        holdPublishOnce = false
+        publishEntered()
+        await publishGate
+      }
+      return origGetAvailableModels()
+    }
+
+    const acpSet = conn.agent.request(v2.methods.agent.session.setConfigOption, {
+      sessionId: 'v2-autocompact',
+      configId: 'autocompact',
+      type: 'boolean',
+      value: false
+    })
+    await withTimeout(publishStarted, 'ACP config publication started')
+
+    const slashCmd = conn.agent.request(v2.methods.agent.session.prompt, {
+      sessionId: 'v2-autocompact',
+      prompt: [{ type: 'text', text: '/autocompact on' }]
+    })
+    await withTimeout(slashCmd, 'slash /autocompact on completed during ACP mutation')
+    assert.equal(state.autoCompactionEnabled, true)
+
+    releasePublish()
+    const acpSetRes = await withTimeout(acpSet, 'ACP set false')
+    assert.deepEqual(setCalls, [false, true, false, true])
+    assert.equal(state.autoCompactionEnabled, true)
+
+    assert.equal(
+      acpSetRes.configOptions.find(o => o.configId === 'autocompact')?.currentValue,
+      true,
+      'set_config_option response must carry the reconciled snapshot after endConfigurationMutation'
+    )
+    const allConfigUpdates = received('config_option_update').map(
+      u => (u.update as v2.ConfigOptionUpdate).configOptions
+    )
+    const lastPublished = allConfigUpdates[allConfigUpdates.length - 1]
+    assert.equal(
+      lastPublished?.find(o => o.configId === 'autocompact')?.currentValue,
+      true,
+      'last config_option_update must match Pi final state after overlapping ACP and /autocompact writes'
+    )
+  } finally {
+    conn.close()
+    proc.restore()
+  }
+})
+
+test('v2: replaying session/resume does not deadlock with overlapping ACP config requests and /autocompact', async () => {
+  let state = {
+    ...fakeState('v2-config-load-deadlock'),
+    autoCompactionEnabled: true
+  }
+  const proc = patchSpawn(state)
+  proc.terminateOnDispose = true
+  proc.getState = async () => state
+  proc.entrySnapshot = {
+    entries: [{ id: 'u1', parentId: null, timestamp: '', type: 'message', message: { role: 'user', content: 'hi' } }],
+    leafId: 'u1'
+  }
+
+  let req1Entered!: () => void
+  const req1Started = new Promise<void>(resolve => {
+    req1Entered = resolve
+  })
+  const req1NeverResolves = new Promise<void>(() => {})
+  let holdFirst = true
+  ;(proc as unknown as { setAutoCompaction: (enabled: boolean) => Promise<void> }).setAutoCompaction =
+    async enabled => {
+      if (holdFirst) {
+        holdFirst = false
+        req1Entered()
+        await proc.pendingRequest(req1NeverResolves)
+      }
+      state = { ...state, autoCompactionEnabled: enabled }
+    }
+
+  const store = {
+    get: () => ({
+      sessionId: 'v2-config-load-deadlock',
+      cwd: TEST_CWD,
+      sessionFile: SESSION_FILE,
+      updatedAt: new Date().toISOString()
+    }),
+    upsert() {}
+  } as unknown as SessionStore
+
+  const { conn, received } = connectV2(undefined, store)
+  try {
+    await initialize(conn)
+    await withTimeout(conn.agent.request(v2.methods.agent.session.new, { cwd: TEST_CWD }), 'new')
+
+    // ACP config request #1 is held inside Pi RPC.
+    const req1 = conn.agent.request(v2.methods.agent.session.setConfigOption, {
+      sessionId: 'v2-config-load-deadlock',
+      configId: 'autocompact',
+      type: 'boolean',
+      value: false
+    })
+    await withTimeout(req1Started, 'config request #1 entered Pi RPC')
+
+    // ACP config request #2 queues behind #1 on agent.configMutationQueues.
+    const req2 = conn.agent.request(v2.methods.agent.session.setConfigOption, {
+      sessionId: 'v2-config-load-deadlock',
+      configId: 'autocompact',
+      type: 'boolean',
+      value: false
+    })
+
+    // /autocompact on overlaps with the held ACP config request.
+    const slashCmd = conn.agent.request(v2.methods.agent.session.prompt, {
+      sessionId: 'v2-config-load-deadlock',
+      prompt: [{ type: 'text', text: '/autocompact on' }]
+    })
+    await new Promise(resolve => setImmediate(resolve))
+
+    // Replaying session/resume tears down the live session while #2 waits for
+    // activeLoads: replay must complete and #2 must settle on the restored session.
+    const resumePromise = conn.agent.request(v2.methods.agent.session.resume, {
+      sessionId: 'v2-config-load-deadlock',
+      cwd: TEST_CWD,
+      replayFrom: { type: 'start' }
+    })
+
+    const [req1Outcome, slashRes, resumeRes, req2Res] = await Promise.all([
+      withTimeout(
+        req1.then(
+          value => ({ status: 'fulfilled' as const, value }),
+          reason => ({ status: 'rejected' as const, reason })
+        ),
+        'config request #1 settled'
+      ),
+      withTimeout(slashCmd, '/autocompact settled'),
+      withTimeout(resumePromise, 'replaying session/resume completed'),
+      withTimeout(req2, 'config request #2 settled')
+    ])
+
+    assert.equal(req1Outcome.status, 'rejected', 'disposed child rejects held config request #1')
+    assert.equal(typeof slashRes.messageId, 'string', '/autocompact settles cleanly')
+    assert.ok(resumeRes, 'replaying session/resume completed without deadlocking')
+    assert.ok(
+      received('user_message').some(u => (u.update as { messageId?: string }).messageId === 'replay:u1'),
+      'replayed history delivered'
+    )
+    assert.equal(
+      req2Res.configOptions.find(o => o.configId === 'autocompact')?.currentValue,
+      false,
+      'queued config request #2 completed on the restored session'
+    )
+  } finally {
+    conn.close()
+    proc.restore()
+  }
+})
+
+test('v2: cancelling /compact while an ACP set_config_option is in flight disposes Pi instead of hanging', async () => {
+  const state = {
+    ...fakeState('v2-cancel-compact-during-config'),
+    autoCompactionEnabled: true
+  }
+  const proc = patchSpawn(state)
+  proc.terminateOnDispose = true
+  proc.getState = async () => state
+
+  let acpWriteEntered!: () => void
+  const acpWriteStarted = new Promise<void>(resolve => {
+    acpWriteEntered = resolve
+  })
+  const neverResolves = new Promise<void>(() => {})
+  ;(proc as unknown as { setAutoCompaction: (enabled: boolean) => Promise<void> }).setAutoCompaction = async () => {
+    acpWriteEntered()
+    await proc.pendingRequest(neverResolves)
+  }
+
+  let compactEntered!: () => void
+  const compactStarted = new Promise<void>(resolve => {
+    compactEntered = resolve
+  })
+  ;(proc as unknown as { compact: () => Promise<unknown> }).compact = async () => {
+    compactEntered()
+    return await proc.pendingRequest(neverResolves)
+  }
+
+  const { conn, received } = connectV2()
+  try {
+    await initialize(conn)
+    await withTimeout(conn.agent.request(v2.methods.agent.session.new, { cwd: TEST_CWD }), 'new')
+
+    const acpSet = conn.agent
+      .request(v2.methods.agent.session.setConfigOption, {
+        sessionId: 'v2-cancel-compact-during-config',
+        configId: 'autocompact',
+        type: 'boolean',
+        value: false
+      })
+      .then(
+        value => ({ status: 'fulfilled' as const, value }),
+        reason => ({ status: 'rejected' as const, reason })
+      )
+    await withTimeout(acpWriteStarted, 'ACP setAutoCompaction entered')
+
+    const compactCmd = conn.agent.request(v2.methods.agent.session.prompt, {
+      sessionId: 'v2-cancel-compact-during-config',
+      prompt: [{ type: 'text', text: '/compact' }]
+    })
+    await withTimeout(compactStarted, '/compact entered Pi RPC')
+    assert.equal(proc.hasPendingRequests(), true)
+
+    await conn.agent.notify(v2.methods.agent.session.cancel, { sessionId: 'v2-cancel-compact-during-config' })
+
+    const [compactRes, acpOutcome] = await Promise.all([
+      withTimeout(compactCmd, '/compact cancelled'),
+      withTimeout(acpSet, 'in-flight ACP config RPC settled after disposal')
+    ])
+    assert.equal(typeof compactRes.messageId, 'string')
+    assert.equal(acpOutcome.status, 'rejected')
+    assert.equal(proc.disposeCount, 1, 'cancelling /compact during an ACP config RPC must dispose Pi')
+    assert.equal(proc.disposed, true)
+    const cancelledIdle = received('state_update').find(
+      update =>
+        (update.update as { state?: string; stopReason?: string }).state === 'idle' &&
+        (update.update as { stopReason?: string }).stopReason === 'cancelled'
+    )
+    assert.ok(cancelledIdle, '/compact reports cancelled idle state')
+  } finally {
+    conn.close()
+    proc.restore()
+  }
+})
+
+test('v2: overlapping /autocompact and ACP set_config_option converge to Pi final state on failure and success', async () => {
+  let state = {
+    ...fakeState('v2-reverse-overlap'),
+    autoCompactionEnabled: true
+  }
+  const proc = patchSpawn(state)
+  proc.terminateOnDispose = true
+  proc.getState = async () => state
+
+  const { conn, received } = connectV2()
+  try {
+    await initialize(conn)
+    await withTimeout(conn.agent.request(v2.methods.agent.session.new, { cwd: TEST_CWD }), 'new')
+
+    // Case 1: /autocompact off writes false and enters its post-command sync
+    // probe; an overlapping ACP set_config_option(model: nonexistent) bumps
+    // configurationEpoch (invalidating that probe) and then fails -32602
+    // without seeding. endConfigurationMutation must trigger a full sync so
+    // the client still receives config_option_update(autocompact: false).
+    let syncProbeEntered!: () => void
+    let releaseSyncProbe!: () => void
+    const syncProbeStarted = new Promise<void>(resolve => {
+      syncProbeEntered = resolve
+    })
+    const syncProbeGate = new Promise<void>(resolve => {
+      releaseSyncProbe = resolve
+    })
+    const origGetAvailableModels = proc.getAvailableModels.bind(proc)
+    let holdSyncProbe = false
+    proc.getAvailableModels = async () => {
+      if (holdSyncProbe) {
+        holdSyncProbe = false
+        syncProbeEntered()
+        await syncProbeGate
+      }
+      return origGetAvailableModels()
+    }
+    ;(proc as unknown as { setAutoCompaction: (enabled: boolean) => Promise<void> }).setAutoCompaction =
+      async enabled => {
+        state = { ...state, autoCompactionEnabled: enabled }
+        if (enabled === false) holdSyncProbe = true
+      }
+
+    const updatesBeforeCase1 = received('config_option_update').length
+    const slashOff = conn.agent.request(v2.methods.agent.session.prompt, {
+      sessionId: 'v2-reverse-overlap',
+      prompt: [{ type: 'text', text: '/autocompact off' }]
+    })
+    await withTimeout(syncProbeStarted, '/autocompact off post-command sync probe started')
+
+    const failingAcpOutcome = conn.agent
+      .request(v2.methods.agent.session.setConfigOption, {
+        sessionId: 'v2-reverse-overlap',
+        configId: 'model',
+        type: 'id',
+        value: 'nonexistent-model'
+      })
+      .then(
+        value => ({ status: 'fulfilled' as const, value }),
+        reason => ({ status: 'rejected' as const, reason })
+      )
+    await new Promise(resolve => setImmediate(resolve))
+
+    releaseSyncProbe()
+    const [slashOffRes, badModelRes] = await Promise.all([
+      withTimeout(slashOff, '/autocompact off completed'),
+      withTimeout(failingAcpOutcome, 'failing unknown model set_config_option')
+    ])
+    assert.equal(typeof slashOffRes.messageId, 'string')
+    assert.equal(badModelRes.status, 'rejected', 'unknown model set_config_option must reject')
+    assert.equal((badModelRes.reason as { code?: number })?.code, -32602)
+
+    const case1Updates = received('config_option_update')
+      .slice(updatesBeforeCase1)
+      .map(u => (u.update as v2.ConfigOptionUpdate).configOptions)
+    const lastCase1 = case1Updates[case1Updates.length - 1]
+    assert.equal(
+      lastCase1?.find(o => o.configId === 'autocompact')?.currentValue,
+      false,
+      'client must converge to autocompact: false even when an overlapping ACP set_config_option fails -32602'
+    )
+
+    // Case 2: /autocompact on held in setAutoCompaction(true), overlapped by a
+    // succeeding ACP set_config_option(autocompact = false). After both settle,
+    // the final config_option_update on the wire must match Pi's final state.
+    let slashOnEntered!: () => void
+    let releaseSlashOn!: () => void
+    const slashOnStarted = new Promise<void>(resolve => {
+      slashOnEntered = resolve
+    })
+    const slashOnGate = new Promise<void>(resolve => {
+      releaseSlashOn = resolve
+    })
+    let holdSlashOn = true
+    ;(proc as unknown as { setAutoCompaction: (enabled: boolean) => Promise<void> }).setAutoCompaction =
+      async enabled => {
+        if (holdSlashOn && enabled === true) {
+          holdSlashOn = false
+          slashOnEntered()
+          await slashOnGate
+        }
+        state = { ...state, autoCompactionEnabled: enabled }
+      }
+
+    const slashOn = conn.agent.request(v2.methods.agent.session.prompt, {
+      sessionId: 'v2-reverse-overlap',
+      prompt: [{ type: 'text', text: '/autocompact on' }]
+    })
+    await withTimeout(slashOnStarted, '/autocompact on entered setAutoCompaction')
+
+    const acpSetFalse = conn.agent.request(v2.methods.agent.session.setConfigOption, {
+      sessionId: 'v2-reverse-overlap',
+      configId: 'autocompact',
+      type: 'boolean',
+      value: false
+    })
+    const acpFalseRes = await withTimeout(acpSetFalse, 'ACP set_config_option(false) completed')
+    assert.equal(acpFalseRes.configOptions.find(o => o.configId === 'autocompact')?.currentValue, false)
+
+    releaseSlashOn()
+    const slashOnRes = await withTimeout(slashOn, '/autocompact on completed')
+    assert.equal(typeof slashOnRes.messageId, 'string')
+    assert.equal(state.autoCompactionEnabled, true)
+
+    const allUpdates = received('config_option_update').map(u => (u.update as v2.ConfigOptionUpdate).configOptions)
+    const lastUpdate = allUpdates[allUpdates.length - 1]
+    assert.equal(
+      lastUpdate?.find(o => o.configId === 'autocompact')?.currentValue,
+      state.autoCompactionEnabled,
+      'final config_option_update on the wire must match Pi final state'
+    )
+  } finally {
+    conn.close()
+    proc.restore()
+  }
+})
+
+test('v2: failed set_config_option on a lazily-restored session emits no unsolicited config_option_update, and concurrent resume does not suppress interrupted-sync recovery', async () => {
+  // 1. Lazily-restored session hitting -32602 must emit zero config_option_update.
+  {
+    const state = {
+      ...fakeState('v2-lazy-invalid-cfg'),
+      autoCompactionEnabled: undefined as unknown
+    }
+    const proc = patchSpawn(state)
+    proc.terminateOnDispose = true
+    const store = {
+      get: () => ({
+        sessionId: 'v2-lazy-invalid-cfg',
+        cwd: TEST_CWD,
+        sessionFile: SESSION_FILE,
+        updatedAt: new Date().toISOString()
+      }),
+      upsert() {}
+    } as unknown as SessionStore
+
+    const { conn, received } = connectV2(undefined, store)
+    try {
+      await initialize(conn)
+      await assert.rejects(
+        () =>
+          withTimeout(
+            conn.agent.request(v2.methods.agent.session.setConfigOption, {
+              sessionId: 'v2-lazy-invalid-cfg',
+              configId: 'autocompact',
+              type: 'boolean',
+              value: false
+            }),
+            'invalid autocompact on unseeded restored session'
+          ),
+        (err: unknown) => (err as { code?: number }).code === -32602
+      )
+      assert.equal(
+        received('config_option_update').length,
+        0,
+        'an isolated -32602 failure on a lazily-restored session must not emit config_option_update'
+      )
+    } finally {
+      conn.close()
+      proc.restore()
+    }
+  }
+
+  // 2. Concurrent non-replay resume seeding during a failing mutation does not suppress recovery of an interrupted sync.
+  {
+    let state = {
+      ...fakeState('v2-resume-during-fail'),
+      autoCompactionEnabled: true
+    }
+    const proc = patchSpawn(state)
+    proc.terminateOnDispose = true
+    const store = {
+      get: () => ({
+        sessionId: 'v2-resume-during-fail',
+        cwd: TEST_CWD,
+        sessionFile: SESSION_FILE,
+        updatedAt: new Date().toISOString()
+      }),
+      upsert() {}
+    } as unknown as SessionStore
+
+    let releaseSyncModels!: () => void
+    let syncModelsStarted!: () => void
+    const syncModelsStartedPromise = new Promise<void>(resolve => {
+      syncModelsStarted = resolve
+    })
+    const syncModelsGate = new Promise<void>(resolve => {
+      releaseSyncModels = resolve
+    })
+    let holdSyncModels = false
+    const origGetModels = proc.getAvailableModels.bind(proc)
+    proc.getAvailableModels = async () => {
+      if (holdSyncModels) {
+        holdSyncModels = false
+        syncModelsStarted()
+        await syncModelsGate
+      }
+      return origGetModels()
+    }
+
+    let releaseWrite!: () => void
+    let writeEntered!: () => void
+    const writeEnteredPromise = new Promise<void>(resolve => {
+      writeEntered = resolve
+    })
+    const writeGate = new Promise<void>(resolve => {
+      releaseWrite = resolve
+    })
+    let failNextPostWriteState = false
+    let holdAcpWrite = false
+    const origGetState = proc.getState.bind(proc)
+    proc.getState = async () => {
+      if (failNextPostWriteState) {
+        failNextPostWriteState = false
+        throw new Error('post-write get_state failed')
+      }
+      return state
+    }
+    void origGetState
+    ;(proc as unknown as { setAutoCompaction: (enabled: boolean) => Promise<void> }).setAutoCompaction =
+      async enabled => {
+        if (holdAcpWrite) {
+          holdAcpWrite = false
+          writeEntered()
+          await writeGate
+          state = { ...state, autoCompactionEnabled: enabled }
+          failNextPostWriteState = true
+          return
+        }
+        state = { ...state, autoCompactionEnabled: enabled }
+      }
+
+    const { conn, received } = connectV2(undefined, store)
+    try {
+      await initialize(conn)
+      await withTimeout(conn.agent.request(v2.methods.agent.session.new, { cwd: TEST_CWD }), 'new')
+
+      // Start /autocompact off and pause its post-command syncSessionConfiguration so inFlightConfigSyncs === 1.
+      holdSyncModels = true
+      const slashOff = conn.agent.request(v2.methods.agent.session.prompt, {
+        sessionId: 'v2-resume-during-fail',
+        prompt: [{ type: 'text', text: '/autocompact off' }]
+      })
+      await withTimeout(syncModelsStartedPromise, 'slash post-command sync parked')
+
+      // Start an ACP mutation that interrupts the in-flight sync, pauses in setAutoCompaction,
+      // and will fail post-write verification after applying `true`.
+      holdAcpWrite = true
+      const acpFail = conn.agent.request(v2.methods.agent.session.setConfigOption, {
+        sessionId: 'v2-resume-during-fail',
+        configId: 'autocompact',
+        type: 'boolean',
+        value: true
+      })
+      await withTimeout(writeEnteredPromise, 'ACP setAutoCompaction entered')
+
+      // Non-replay resume calls seedSessionConfiguration while ACP mutation is active.
+      await withTimeout(
+        conn.agent.request(v2.methods.agent.session.resume, {
+          sessionId: 'v2-resume-during-fail',
+          cwd: TEST_CWD
+        }),
+        'concurrent non-replay resume'
+      )
+
+      // Release both: ACP fails verification (-32603) after mutating Pi to true;
+      // endConfigurationMutation must still run recovery sync because THIS mutation did not publish.
+      releaseSyncModels()
+      releaseWrite()
+      await assert.rejects(
+        () => withTimeout(acpFail, 'failing ACP mutation'),
+        (err: unknown) => (err as { code?: number }).code === -32603
+      )
+      await withTimeout(slashOff, 'slash /autocompact off')
+
+      const allUpdates = received('config_option_update').map(u => (u.update as v2.ConfigOptionUpdate).configOptions)
+      const lastUpdate = allUpdates[allUpdates.length - 1]
+      assert.equal(
+        lastUpdate?.find(o => o.configId === 'autocompact')?.currentValue,
+        true,
+        'concurrent resume seeding must not suppress interrupted-sync recovery on a failed mutation'
+      )
+    } finally {
+      conn.close()
+      proc.restore()
+    }
   }
 })

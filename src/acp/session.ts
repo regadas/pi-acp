@@ -330,6 +330,10 @@ export class PiAcpSession {
   private configurationMutationDepth = 0
   private configurationEpoch = 0
   private deferredThinkingLevel: string | undefined
+  private deferredConfigSync = false
+  private inFlightConfigSyncs = 0
+  private configurationMutationInterruptedSync = false
+  private configurationMutationSeeded = false
 
   readonly proc: PiRpcProcess
   private readonly conn: AcpClient
@@ -343,9 +347,10 @@ export class PiAcpSession {
   // The unstable `subagents` client capability gates every subagent_update /
   // session_message emission for pi-subagents child sessions.
   private readonly supportsSubagentUpdates: boolean
-  // Negotiated v1 `clientCapabilities.session.compaction` and `.notices`.
+  // Negotiated v1 `clientCapabilities.session.compaction`, `.notices`, and `.configOptions.boolean`.
   private readonly supportsCompactionUpdates: boolean
   private readonly supportsNotices: boolean
+  private readonly supportsBooleanConfigOptions: boolean
   private activeCompaction: CompactionCard | null = null
   private manualCompactionEpoch = 0
   private activeManualCompaction: {
@@ -480,6 +485,7 @@ export class PiAcpSession {
     supportsSubagentUpdates?: boolean
     supportsCompactionUpdates?: boolean
     supportsNotices?: boolean
+    supportsBooleanConfigOptions?: boolean
     authMethods?: AuthMethod[]
     /** Additional validated workspace roots for this session's child. */
     additionalDirectories?: readonly string[]
@@ -499,6 +505,7 @@ export class PiAcpSession {
     this.supportsSubagentUpdates = opts.supportsSubagentUpdates ?? false
     this.supportsCompactionUpdates = opts.supportsCompactionUpdates ?? false
     this.supportsNotices = opts.supportsNotices ?? false
+    this.supportsBooleanConfigOptions = opts.supportsBooleanConfigOptions ?? false
     this.authMethods = opts.authMethods ?? []
     this.deferredAdmissionTimeoutMs = opts.deferredAdmissionTimeoutMs ?? DEFERRED_ADMISSION_TIMEOUT_MS
     this.genericBashCoalesceBytes = opts.genericBashCoalesceBytes ?? GENERIC_BASH_COALESCE_BYTES
@@ -1885,8 +1892,11 @@ export class PiAcpSession {
 
   // An ACP-driven publication is authoritative: bumping the epoch discards
   // every configuration probe requested or read before this state.
+  // Intentionally leaves `deferredConfigSync` intact so any external turn or
+  // command sync deferred during this mutation still reconciles afterwards.
   seedSessionConfiguration(configOptions: SessionConfigOption[]): void {
     this.configurationEpoch += 1
+    this.configurationMutationSeeded = true
     this.applyPublishedConfiguration(configOptions)
   }
 
@@ -1901,18 +1911,43 @@ export class PiAcpSession {
   // Pi echoes ACP thinking mutations as events; hold that echo until the
   // request's own configuration publication has seeded the de-duplication state.
   beginConfigurationMutation(): void {
+    if (this.configurationMutationDepth === 0) {
+      this.configurationMutationInterruptedSync = this.inFlightConfigSyncs > 0
+      this.configurationMutationSeeded = false
+    }
     this.configurationMutationDepth += 1
     this.configurationEpoch += 1
   }
 
-  async endConfigurationMutation(): Promise<void> {
-    if (this.configurationMutationDepth === 0) return
+  async endConfigurationMutation(opts?: { seeded?: boolean }): Promise<SessionConfigOption[] | undefined> {
+    if (this.configurationMutationDepth === 0) return undefined
     this.configurationMutationDepth -= 1
-    if (this.configurationMutationDepth > 0 || this.deferredThinkingLevel === undefined) return
+    if (this.configurationMutationDepth > 0) return undefined
 
+    const hadDeferredSync = this.deferredConfigSync
+    const hadInterruptedSync = this.configurationMutationInterruptedSync
+    const seeded = opts?.seeded ?? this.configurationMutationSeeded
     const level = this.deferredThinkingLevel
+    this.deferredConfigSync = false
+    this.configurationMutationInterruptedSync = false
+    this.configurationMutationSeeded = false
     this.deferredThinkingLevel = undefined
-    await this.syncSessionConfiguration(undefined, level).catch(() => {})
+
+    const needsFullSync = hadDeferredSync || (hadInterruptedSync && !seeded)
+    if ((!needsFullSync && level === undefined) || this.isUnavailable()) return undefined
+
+    // A failed mutation throws instead of returning configOptions; kick off
+    // recovery without blocking the error behind an already-parked sync probe.
+    if (!seeded) {
+      void this.syncSessionConfiguration(undefined, needsFullSync ? undefined : level).catch(() => {})
+      return undefined
+    }
+
+    try {
+      return await this.syncSessionConfiguration(undefined, needsFullSync ? undefined : level)
+    } catch {
+      return undefined
+    }
   }
 
   syncSessionConfiguration(
@@ -1920,41 +1955,52 @@ export class PiAcpSession {
     expectedThoughtLevel?: string,
     isCancelled?: () => boolean
   ): Promise<SessionConfigOption[]> {
+    if (this.configurationMutationDepth > 0) {
+      this.deferredConfigSync = true
+      return Promise.resolve(this.publishedConfigOptions)
+    }
     // Captured at invocation rather than inside the queued callback: a probe
     // requested before an ACP mutation must be discarded even when it only
     // starts (and therefore reads pi) after that mutation bumped the epoch.
     // Publishing such an answer would resurrect the pre-mutation configuration.
     const epoch = this.configurationEpoch
     const isStale = () => this.isUnavailable() || this.configurationEpoch !== epoch || Boolean(isCancelled?.())
+    this.inFlightConfigSyncs += 1
     const operation = this.configurationSyncTail.then(async () => {
-      if (isStale()) return this.publishedConfigOptions
-      if (
-        expectedThoughtLevel !== undefined &&
-        this.publishedThoughtLevel === expectedThoughtLevel &&
-        this.publishedConfigFingerprint !== undefined
-      ) {
-        return this.publishedConfigOptions
-      }
-
-      const configOptions = await getSessionConfiguration(this.proc, pre)
-      if (isStale()) return this.publishedConfigOptions
-      const fingerprint = JSON.stringify(configOptions)
-
-      if (this.publishedConfigFingerprint !== fingerprint) {
-        await this.enqueueUpdate(
-          {
-            sessionUpdate: 'config_option_update',
-            configOptions
-          },
-          isStale
-        )
+      try {
         if (isStale()) return this.publishedConfigOptions
-        // A sync's own publication is not an ACP mutation: it must not
-        // invalidate probes that were already requested by later pi events.
-        this.applyPublishedConfiguration(configOptions)
-      }
+        if (
+          expectedThoughtLevel !== undefined &&
+          this.publishedThoughtLevel === expectedThoughtLevel &&
+          this.publishedConfigFingerprint !== undefined
+        ) {
+          return this.publishedConfigOptions
+        }
 
-      return configOptions
+        const configOptions = await getSessionConfiguration(this.proc, pre, {
+          includeBoolean: this.supportsBooleanConfigOptions
+        })
+        if (isStale()) return this.publishedConfigOptions
+        const fingerprint = JSON.stringify(configOptions)
+
+        if (this.publishedConfigFingerprint !== fingerprint) {
+          await this.enqueueUpdate(
+            {
+              sessionUpdate: 'config_option_update',
+              configOptions
+            },
+            isStale
+          )
+          if (isStale()) return this.publishedConfigOptions
+          // A sync's own publication is not an ACP mutation: it must not
+          // invalidate probes that were already requested by later pi events.
+          this.applyPublishedConfiguration(configOptions)
+        }
+
+        return configOptions
+      } finally {
+        this.inFlightConfigSyncs -= 1
+      }
     })
 
     this.configurationSyncTail = operation.then(

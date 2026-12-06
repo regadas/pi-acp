@@ -5,23 +5,29 @@ import type { AcpSessionUpdate } from '../../src/acp/client.js'
 import {
   isTransparentUpdate,
   toV2AvailableCommands,
+  toV2ConfigOptions,
   toV2InitializeResponse,
   toV2NewSessionResponse,
   toV2ResumeSessionResponse,
   toV2SessionUpdate,
-  v1InitializeRequest
+  v1InitializeRequest,
+  v1SetSessionConfigOptionRequest
 } from '../../src/acp/v2/translate.js'
 
-test('v1InitializeRequest: a v2 initialize forwards baseline subagents, compaction, and notices capabilities as opted in', () => {
-  // Empty capabilities (and none at all): subagents, compaction, and notices
-  // are baseline v2, so the forwarded v1 request opts the engine in on every v2 connection.
+test('v1InitializeRequest: a v2 initialize forwards baseline subagents, compaction, notices, and boolean config capabilities as opted in', () => {
+  // Empty capabilities (and none at all): subagents, compaction, notices, and
+  // boolean config options are baseline v2, so the forwarded v1 request opts
+  // the engine in on every v2 connection.
   for (const capabilities of [{} as const, undefined]) {
     assert.deepEqual(
       v1InitializeRequest({ protocolVersion: 2, info: { name: 'v2-client', version: '0.0.0' }, capabilities }),
       {
         protocolVersion: 1,
         clientInfo: { name: 'v2-client', version: '0.0.0' },
-        clientCapabilities: { session: { compaction: {}, notices: {} }, subagents: {} }
+        clientCapabilities: {
+          session: { compaction: {}, notices: {}, configOptions: { boolean: {} } },
+          subagents: {}
+        }
       }
     )
   }
@@ -38,7 +44,7 @@ test('v1InitializeRequest: a v2 initialize forwards baseline subagents, compacti
       clientInfo: { name: 'v2-client', version: '0.0.0' },
       clientCapabilities: {
         elicitation: { form: {} },
-        session: { compaction: {}, notices: {} },
+        session: { compaction: {}, notices: {}, configOptions: { boolean: {} } },
         subagents: {}
       }
     }
@@ -194,4 +200,53 @@ test('toV2InitializeResponse advertises title and status capabilities, and setup
   const resumed = toV2ResumeSessionResponse({}, commands)
   assert.deepEqual(resumed.availableCommands, created.availableCommands)
   assert.equal(toV2NewSessionResponse({ sessionId: 's1' }, []).availableCommands, undefined)
+})
+
+test('v2 config option translation handles boolean options and boolean set_config_option requests', () => {
+  assert.deepEqual(
+    toV2ConfigOptions([
+      {
+        type: 'boolean',
+        id: 'autocompact',
+        name: 'Auto-compaction',
+        description: 'Automatically compact context',
+        currentValue: true
+      }
+    ]),
+    [
+      {
+        type: 'boolean',
+        configId: 'autocompact',
+        name: 'Auto-compaction',
+        description: 'Automatically compact context',
+        currentValue: true
+      }
+    ]
+  )
+
+  assert.deepEqual(
+    v1SetSessionConfigOptionRequest({
+      sessionId: 's1',
+      configId: 'autocompact',
+      type: 'boolean',
+      value: false
+    }),
+    {
+      sessionId: 's1',
+      configId: 'autocompact',
+      type: 'boolean',
+      value: false
+    }
+  )
+
+  assert.throws(
+    () =>
+      v1SetSessionConfigOptionRequest({
+        sessionId: 's1',
+        configId: 'autocompact',
+        type: '_custom',
+        value: 123
+      }),
+    (err: unknown) => (err as { code?: number }).code === -32602
+  )
 })

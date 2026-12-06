@@ -208,7 +208,7 @@ export function v1InitializeRequest(params: v2.InitializeRequest): InitializeReq
     clientInfo: params.info,
     clientCapabilities: {
       ...(elicitation?.form != null ? { elicitation: { form: elicitation.form } } : {}),
-      session: { compaction: {}, notices: {} },
+      session: { compaction: {}, notices: {}, configOptions: { boolean: {} } },
       subagents: {}
     }
   }
@@ -291,21 +291,30 @@ export function toV2ResumeSessionResponse(
 }
 
 /**
- * The v1 request a v2 `session/set_config_option` means. Only id values map:
- * the adapter's config options (model, thinking level) are select options.
+ * The v1 request a v2 `session/set_config_option` means: id (select) and
+ * boolean values map onto the engine's config options.
  */
 export function v1SetSessionConfigOptionRequest(
   params: v2.SetSessionConfigOptionRequest
 ): SetSessionConfigOptionRequest {
-  if (!v2.SetSessionConfigOptionRequest.isId(params)) {
-    throw RequestError.invalidParams({}, `Expected string value for config option: ${params.configId}`)
+  if (v2.SetSessionConfigOptionRequest.isId(params)) {
+    return {
+      sessionId: params.sessionId,
+      configId: params.configId,
+      value: params.value,
+      ...(params._meta != null ? { _meta: params._meta } : {})
+    }
   }
-  return {
-    sessionId: params.sessionId,
-    configId: params.configId,
-    value: params.value,
-    ...(params._meta != null ? { _meta: params._meta } : {})
+  if (v2.SetSessionConfigOptionRequest.isBoolean(params)) {
+    return {
+      sessionId: params.sessionId,
+      configId: params.configId,
+      type: 'boolean',
+      value: params.value,
+      ...(params._meta != null ? { _meta: params._meta } : {})
+    }
   }
+  throw RequestError.invalidParams({}, `Unsupported value type for config option: ${params.configId}`)
 }
 
 export function toV2SetSessionConfigOptionResponse(

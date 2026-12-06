@@ -36,8 +36,10 @@ import { builtinAvailableCommands, runBuiltinCommand } from './builtin-commands.
 import { replaySessionHistory } from './history-replay.js'
 import { SessionManager } from './session-manager.js'
 import {
+  AUTOCOMPACT_CONFIG_ID,
   MODEL_CONFIG_ID,
   THOUGHT_LEVEL_CONFIG_ID,
+  applyAutoCompaction,
   applySessionModel,
   applyThinkingLevel,
   emitConfigOptionsUpdate,
@@ -211,9 +213,10 @@ export class PiAcpAgent {
   // Negotiated at initialize: the unstable `subagents` capability gates ACP
   // child-session announcements for pi-subagents activity.
   private supportsSubagentUpdates = false
-  // Negotiated at initialize: `clientCapabilities.session.compaction` and `.notices`.
+  // Negotiated at initialize: `clientCapabilities.session.compaction`, `.notices`, and `.configOptions.boolean`.
   private supportsCompactionUpdates = false
   private supportsNotices = false
+  private supportsBooleanConfigOptions = false
 
   dispose(): void {
     // Marking disposed first lets every in-flight create/restore that crosses
@@ -827,6 +830,7 @@ export class PiAcpAgent {
       supportsSubagentUpdates: this.supportsSubagentUpdates,
       supportsCompactionUpdates: this.supportsCompactionUpdates,
       supportsNotices: this.supportsNotices,
+      supportsBooleanConfigOptions: this.supportsBooleanConfigOptions,
       authMethods: this.authMethods,
       supportsElicitationForm: this.supportsElicitationForm,
       additionalDirectories
@@ -909,7 +913,11 @@ export class PiAcpAgent {
       | {
           auth?: { terminal?: unknown } | null
           elicitation?: { form?: unknown } | null
-          session?: { compaction?: unknown | null; notices?: unknown | null } | null
+          session?: {
+            compaction?: unknown | null
+            notices?: unknown | null
+            configOptions?: { boolean?: unknown | null } | null
+          } | null
           subagents?: unknown | null
           _meta?: Record<string, unknown> | null
         }
@@ -921,6 +929,7 @@ export class PiAcpAgent {
     this.supportsSubagentUpdates = clientCapabilities?.subagents != null
     this.supportsCompactionUpdates = isCapabilityObject(clientCapabilities?.session?.compaction)
     this.supportsNotices = isCapabilityObject(clientCapabilities?.session?.notices)
+    this.supportsBooleanConfigOptions = isCapabilityObject(clientCapabilities?.session?.configOptions?.boolean)
     // Terminal auth methods are advertised only against the stable v1
     // `auth.terminal` capability; the optional `_meta["terminal-auth"]`
     // launch spec is added only when the client also declared its meta flag.
@@ -979,6 +988,7 @@ export class PiAcpAgent {
       supportsSubagentUpdates: this.supportsSubagentUpdates,
       supportsCompactionUpdates: this.supportsCompactionUpdates,
       supportsNotices: this.supportsNotices,
+      supportsBooleanConfigOptions: this.supportsBooleanConfigOptions,
       authMethods: this.authMethods,
       supportsElicitationForm: this.supportsElicitationForm,
       additionalDirectories
@@ -1009,10 +1019,14 @@ export class PiAcpAgent {
         )
       }
 
-      configOptions = await getSessionConfiguration(session.proc, {
-        state: unwrap(stateResult),
-        availableModels
-      })
+      configOptions = await getSessionConfiguration(
+        session.proc,
+        {
+          state: unwrap(stateResult),
+          availableModels
+        },
+        { includeBoolean: this.supportsBooleanConfigOptions }
+      )
       session.seedSessionConfiguration(configOptions)
 
       if (opts?.onAvailableCommands) {
@@ -1491,7 +1505,9 @@ export class PiAcpAgent {
             consumeBufferedLiveUpdates: opts?.consumeBufferedLiveUpdates
           })
 
-          const configOptions = await getSessionConfiguration(proc)
+          const configOptions = await getSessionConfiguration(proc, undefined, {
+            includeBoolean: this.supportsBooleanConfigOptions
+          })
           this.assertLoadActive(params.sessionId, generation)
           session.seedSessionConfiguration(configOptions)
 
@@ -1577,7 +1593,9 @@ export class PiAcpAgent {
       let configOptions: Awaited<ReturnType<typeof getSessionConfiguration>>
       try {
         // Unlike session/load, resume MUST NOT replay conversation history.
-        configOptions = await getSessionConfiguration(session.proc)
+        configOptions = await getSessionConfiguration(session.proc, undefined, {
+          includeBoolean: this.supportsBooleanConfigOptions
+        })
         session.seedSessionConfiguration(configOptions)
 
         if (opts?.onAvailableCommands) {
@@ -1901,14 +1919,22 @@ export class PiAcpAgent {
   async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
     const configId = String(params.configId)
 
-    if (typeof params.value !== 'string') {
-      throw RequestError.invalidParams({}, `Expected string value for config option: ${configId}`)
+    if (configId === AUTOCOMPACT_CONFIG_ID) {
+      if (!this.supportsBooleanConfigOptions) {
+        throw RequestError.invalidParams({}, `Unknown config option: ${configId}`)
+      }
+      if (!('type' in params) || params.type !== 'boolean' || typeof params.value !== 'boolean') {
+        throw RequestError.invalidParams({}, `Expected boolean value for config option: ${configId}`)
+      }
+    } else if (configId === MODEL_CONFIG_ID || configId === THOUGHT_LEVEL_CONFIG_ID) {
+      if (typeof params.value !== 'string' || ('type' in params && params.type === 'boolean')) {
+        throw RequestError.invalidParams({}, `Expected string value for config option: ${configId}`)
+      }
+    } else {
+      throw RequestError.invalidParams({}, `Unknown config option: ${configId}`)
     }
 
     const value = params.value
-    if (configId !== MODEL_CONFIG_ID && configId !== THOUGHT_LEVEL_CONFIG_ID) {
-      throw RequestError.invalidParams({}, `Unknown config option: ${configId}`)
-    }
 
     // Restore + check + write + verify + publish run as one exclusive mutation.
     // Restoring first preserves resource-not-found precedence and prevents
@@ -1923,24 +1949,36 @@ export class PiAcpAgent {
       // A close admitted while the restore was in flight must not have its
       // freshly restored child written to or published on.
       this.assertCloseAdmissionCurrent(params.sessionId, closeAdmission)
-      if (configId === THOUGHT_LEVEL_CONFIG_ID && !isThinkingLevel(value)) {
-        throw RequestError.invalidParams({}, `Unknown thinking level: ${value}`)
+      if (configId === THOUGHT_LEVEL_CONFIG_ID && !isThinkingLevel(value as string)) {
+        throw RequestError.invalidParams({}, `Unknown thinking level: ${value as string}`)
       }
       session.beginConfigurationMutation()
+      let options: Awaited<ReturnType<typeof getSessionConfiguration>> | undefined
+      let published = false
       try {
         const state =
           configId === MODEL_CONFIG_ID
-            ? await applySessionModel(session.proc, value)
-            : await applyThinkingLevel(session.proc, value as ThinkingLevel)
+            ? await applySessionModel(session.proc, value as string)
+            : configId === THOUGHT_LEVEL_CONFIG_ID
+              ? await applyThinkingLevel(session.proc, value as ThinkingLevel)
+              : await applyAutoCompaction(session.proc, value as boolean)
         // Publish through the session queue: an event-driven sync may already
         // have a stale update in flight, and only shared ordering guarantees
         // this mutation's state is the last one on the wire.
-        const options = await emitConfigOptionsUpdate(session, session.sessionId, session.proc, { state })
+        options = await emitConfigOptionsUpdate(
+          session,
+          session.sessionId,
+          session.proc,
+          { state },
+          { includeBoolean: this.supportsBooleanConfigOptions }
+        )
         session.seedSessionConfiguration(options)
-        return options
+        published = true
       } finally {
-        await session.endConfigurationMutation()
+        const reconciled = await session.endConfigurationMutation({ seeded: published })
+        if (published && reconciled) options = reconciled
       }
+      return options!
     })
     return { configOptions }
   }

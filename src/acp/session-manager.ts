@@ -25,6 +25,8 @@ type SessionCreateParams = {
   supportsCompactionUpdates?: boolean
   /** Client negotiated `clientCapabilities.session.notices`. */
   supportsNotices?: boolean
+  /** Client negotiated `clientCapabilities.session.configOptions.boolean` (baseline on v2). */
+  supportsBooleanConfigOptions?: boolean
   /** Auth methods the owning agent advertised at initialize (for auth-required errors). */
   authMethods?: AuthMethod[]
   supportsElicitationForm?: boolean
@@ -475,6 +477,7 @@ export class SessionManager {
       supportsSubagentUpdates: params.supportsSubagentUpdates,
       supportsCompactionUpdates: params.supportsCompactionUpdates,
       supportsNotices: params.supportsNotices,
+      supportsBooleanConfigOptions: params.supportsBooleanConfigOptions,
       authMethods: params.authMethods,
       supportsElicitationForm: params.supportsElicitationForm,
       additionalDirectories: params.additionalDirectories
