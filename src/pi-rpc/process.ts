@@ -8,7 +8,7 @@ import { CLIENT_SYSTEM_PROMPT_ENV, type ClientSystemPrompt } from './client-syst
 import { PI_ACP_MCP_SERVERS_FILE_ENV, writeClientMcpServersFile, type PiMcpServerEntry } from './client-mcp-servers.js'
 import { WORKSPACE_ROOTS_ENV } from './workspace-instructions.js'
 import { LfLineDecoder } from './line-decoder.js'
-import { assertSupportedPiVersion, comparePiVersions, PiVersionError } from './version.js'
+import { assertStatelessMcpPiVersion, assertSupportedPiVersion, PiVersionError } from './version.js'
 import {
   decodeLifecycleWidget,
   decodePiRecord,
@@ -134,6 +134,10 @@ type SpawnParams = {
   systemPrompt?: ClientSystemPrompt
   /** Resolved client-provided MCP servers passed via a private one-shot 0600 file. */
   mcpServers?: readonly PiMcpServerEntry[]
+  /** Deferred MCP server resolver invoked only after Pi version checks pass (avoids starting unused bridges). */
+  resolveMcpServers?: () => Promise<readonly PiMcpServerEntry[]>
+  /** True when the deferred MCP servers include an ACP bridge requiring stateless MCP 2026-07-28 (pi >= 1.8.0). */
+  requiresStatelessMcp?: boolean
   /** Cancels the version preflight before the RPC child is spawned. */
   signal?: AbortSignal
   /**
@@ -407,27 +411,38 @@ export class PiRpcProcess {
     // installs run under Bun; overrides always launch exactly as configured.
     const defaultCommand = params.piCommand === undefined
 
+    const hasStatelessMcp = (entries?: readonly PiMcpServerEntry[]): boolean =>
+      entries?.some(entry => 'protocol' in entry.config && entry.config.protocol === '2026-07-28') ?? false
+
+    const throwIfAborted = (): void => {
+      if (!params.signal?.aborted) return
+      if (params.signal.reason !== undefined) throw params.signal.reason
+      const error = new Error('The operation was aborted')
+      error.name = 'AbortError'
+      throw error
+    }
+
     // Fail closed on unsupported pi versions (see MIN_PI_VERSION) before
-    // spawning: ACP prompt lifecycle depends on pi's settlement boundaries.
-    // Launch failures resolve null here; the RPC spawn surfaces the error.
-    let detectedVersion: string | null
+    // spawning or starting MCP-over-ACP bridges: ACP prompt lifecycle depends
+    // on pi's settlement boundaries. Launch failures resolve null here; the RPC
+    // spawn surfaces the error.
+    let mcpServers: readonly PiMcpServerEntry[] | undefined
     try {
-      detectedVersion = await assertSupportedPiVersion(cmd, params.cwd, params.signal, defaultCommand)
+      const detectedVersion = await assertSupportedPiVersion(cmd, params.cwd, params.signal, defaultCommand)
+      if (params.requiresStatelessMcp || hasStatelessMcp(params.mcpServers)) {
+        assertStatelessMcpPiVersion(detectedVersion)
+      }
+      throwIfAborted()
+      mcpServers = params.resolveMcpServers ? await params.resolveMcpServers() : params.mcpServers
+      throwIfAborted()
+      if (!params.requiresStatelessMcp && hasStatelessMcp(mcpServers)) {
+        assertStatelessMcpPiVersion(detectedVersion)
+      }
     } catch (e) {
       if (e instanceof PiVersionError) {
         throw new PiRpcSpawnError(e.message, { code: 'UNSUPPORTED_PI_VERSION', cause: e })
       }
       throw e
-    }
-
-    const requiresStatelessMcp = params.mcpServers?.some(
-      entry => 'protocol' in entry.config && entry.config.protocol === '2026-07-28'
-    )
-    if (requiresStatelessMcp && detectedVersion !== null && comparePiVersions(detectedVersion, '1.8.0') < 0) {
-      throw new PiRpcSpawnError(
-        `MCP-over-ACP (type: "acp") requires pi >= 1.8.0 for stateless MCP 2026-07-28 support (found pi ${detectedVersion}).`,
-        { code: 'UNSUPPORTED_PI_VERSION' }
-      )
     }
 
     // Themes are noise in rpc mode; extensions and prompt templates stay on
@@ -481,9 +496,9 @@ export class PiRpcProcess {
     }
     delete env[PI_ACP_MCP_SERVERS_FILE_ENV]
     let cleanupMcpServersFile: (() => void) | undefined
-    if (params.mcpServers?.length) {
+    if (mcpServers?.length) {
       try {
-        const written = writeClientMcpServersFile(params.mcpServers)
+        const written = writeClientMcpServersFile(mcpServers)
         cleanupMcpServersFile = written.cleanup
         env[PI_ACP_MCP_SERVERS_FILE_ENV] = written.filePath
       } catch (error) {

@@ -9,7 +9,7 @@ import type {
 } from '@agentclientprotocol/sdk/unstable'
 import type { AcpClient, AcpSessionNotification, AcpSessionUpdate } from './client.js'
 import { fileSnapshot } from './file-snapshot.js'
-import { isValidAbsolutePath } from './paths.js'
+import { isWireAbsolutePath } from './paths.js'
 import { sessionSourceSeq } from './replay-entry-id.js'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -2056,7 +2056,7 @@ export class PiAcpSession {
           sessionUpdate: 'terminal_update',
           terminalId: params.toolCallId,
           ...(command ? { command } : {}),
-          ...(isValidAbsolutePath(this.cwd) ? { cwd: this.cwd } : {})
+          ...(isWireAbsolutePath(this.cwd) ? { cwd: this.cwd } : {})
         })
       } else if (command !== undefined && this.v2TerminalCommands.get(params.toolCallId) !== command) {
         this.v2TerminalCommands.set(params.toolCallId, command)

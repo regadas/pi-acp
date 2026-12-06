@@ -1,6 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -32,6 +42,7 @@ import { createPiAcpAgentApp } from '../../src/acp/app.js'
 import { createPiAcpV2AgentApp } from '../../src/acp/v2/app.js'
 import { SessionStore } from '../../src/acp/session-store.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
+import { clearPiVersionCacheForTests } from '../../src/pi-rpc/version.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, acpStreamPair, asAgentConn } from '../helpers/fakes.js'
 
 const isInvalidParams = (err: unknown): boolean => err instanceof RequestError && err.code === -32602
@@ -243,9 +254,18 @@ test('normalizeClientMcpServers: enforces transport, security, naming, count, an
   assert.throws(() => normalizeClientMcpServers(oversized), isInvalidParams)
 })
 
-test('clientMcpServerSpecsEqual compares canonical specs accurately, with order/case-insensitive HTTP headers', () => {
+test('clientMcpServerSpecsEqual compares canonical specs order-independently for servers, stdio.env, and HTTP headers', () => {
   const a: ClientMcpServerSpec[] = [
-    { type: 'stdio', name: 's', command: '/bin/mcp', args: ['a'], env: [{ name: 'K', value: '1' }] },
+    {
+      type: 'stdio',
+      name: 's',
+      command: '/bin/mcp',
+      args: ['a', 'b'],
+      env: [
+        { name: 'K1', value: '1' },
+        { name: 'K2', value: '2' }
+      ]
+    },
     {
       type: 'http',
       name: 'h',
@@ -261,7 +281,7 @@ test('clientMcpServerSpecsEqual compares canonical specs accurately, with order/
   assert.equal(clientMcpServerSpecsEqual(a, structuredClone(a)), true)
   assert.equal(
     clientMcpServerSpecsEqual(a, [
-      { ...a[0]! },
+      { ...a[2]! },
       {
         type: 'http',
         name: 'h',
@@ -271,10 +291,37 @@ test('clientMcpServerSpecsEqual compares canonical specs accurately, with order/
           { name: 'authorization', value: 'Bearer tok' }
         ]
       },
-      { ...a[2]! }
+      {
+        type: 'stdio',
+        name: 's',
+        command: '/bin/mcp',
+        args: ['a', 'b'],
+        env: [
+          { name: 'K2', value: '2' },
+          { name: 'K1', value: '1' }
+        ]
+      }
     ]),
     true,
-    'reordered and recased HTTP headers must compare equal'
+    'reordered top-level servers, reordered stdio.env, and reordered/recased HTTP headers must compare equal'
+  )
+  assert.equal(
+    clientMcpServerSpecsEqual(a, [
+      {
+        type: 'stdio',
+        name: 's',
+        command: '/bin/mcp',
+        args: ['a', 'b'],
+        env: [
+          { name: 'k1', value: '1' },
+          { name: 'K2', value: '2' }
+        ]
+      },
+      { ...a[1]! },
+      { ...a[2]! }
+    ]),
+    false,
+    'stdio.env names remain case-sensitive'
   )
   assert.equal(
     clientMcpServerSpecsEqual(a, [
@@ -412,8 +459,10 @@ test('PiAcpAgent lifecycle: newSession, resumeSession reuse/replace, loadSession
   ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = async (params: {
     sessionPath?: string
     mcpServers?: readonly PiMcpServerEntry[]
+    resolveMcpServers?: () => Promise<readonly PiMcpServerEntry[]>
   }) => {
     seq += 1
+    const mcpServers = params.resolveMcpServers ? await params.resolveMcpServers() : params.mcpServers
     const proc = new FakePiRpcProcess()
     proc.terminateOnDispose = true
     const sessionId = params.sessionPath ? 'sess-mcp' : `sess-new-${seq}`
@@ -436,7 +485,7 @@ test('PiAcpAgent lifecycle: newSession, resumeSession reuse/replace, loadSession
       model: { provider: 'test', id: 'model', name: 'model', reasoning: false },
       thinkingLevel: 'off'
     }
-    spawned.push({ proc, mcpServers: params.mcpServers })
+    spawned.push({ proc, mcpServers })
     return proc
   }
 
@@ -458,7 +507,17 @@ test('PiAcpAgent lifecycle: newSession, resumeSession reuse/replace, loadSession
       name: 'local',
       command: '/usr/bin/mcp',
       args: ['--a'],
-      env: [{ name: 'SECRET', value: 's1' }]
+      env: [
+        { name: 'SECRET', value: 's1' },
+        { name: 'MODE', value: 'fast' }
+      ]
+    }
+    const stdioServerReorderedEnv = {
+      ...stdioServer,
+      env: [
+        { name: 'MODE', value: 'fast' },
+        { name: 'SECRET', value: 's1' }
+      ]
     }
 
     // 1. newSession bridges and passes mcpServers, never persists them in SessionStore
@@ -477,10 +536,10 @@ test('PiAcpAgent lifecycle: newSession, resumeSession reuse/replace, loadSession
     assert.ok(!storeSerialized.includes('srv-1'))
     assert.ok(!storeSerialized.includes('tok-1'))
 
-    // 2. resumeSession with equal mcpServers (including acp) reuses the live child without restarting or re-bridging
-    await agent.resumeSession({ sessionId, cwd, mcpServers: [acpServer, stdioServer] })
-    assert.equal(spawned.length, 1, 'equal mcpServers must reuse live child')
-    assert.equal(bridgeCalls, 1, 'equal acp server must not re-bridge on live reuse')
+    // 2. resumeSession with equal mcpServers (including reordered servers & reordered stdio.env) reuses live child
+    await agent.resumeSession({ sessionId, cwd, mcpServers: [stdioServerReorderedEnv, acpServer] })
+    assert.equal(spawned.length, 1, 'reordered mcpServers and stdio.env must reuse live child')
+    assert.equal(bridgeCalls, 1, 'reordered equal acp server must not re-bridge on live reuse')
 
     // 3. resumeSession with changed mcpServers replaces the child
     const httpServer = {
@@ -492,12 +551,17 @@ test('PiAcpAgent lifecycle: newSession, resumeSession reuse/replace, loadSession
     // Overwrite state identity for restore matching on next spawn
     const prevSpawn = (
       PiRpcProcess as unknown as {
-        spawn: (params: { sessionPath?: string; mcpServers?: readonly PiMcpServerEntry[] }) => Promise<FakePiRpcProcess>
+        spawn: (params: {
+          sessionPath?: string
+          mcpServers?: readonly PiMcpServerEntry[]
+          resolveMcpServers?: () => Promise<readonly PiMcpServerEntry[]>
+        }) => Promise<FakePiRpcProcess>
       }
     ).spawn
     ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = async (params: {
       sessionPath?: string
       mcpServers?: readonly PiMcpServerEntry[]
+      resolveMcpServers?: () => Promise<readonly PiMcpServerEntry[]>
     }) => {
       const proc = await prevSpawn(params)
       const stored = store.get(sessionId)!
@@ -553,7 +617,9 @@ test('PiAcpAgent lifecycle: newSession, resumeSession reuse/replace, loadSession
     ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = async (params: {
       sessionPath?: string
       mcpServers?: readonly PiMcpServerEntry[]
+      resolveMcpServers?: () => Promise<readonly PiMcpServerEntry[]>
     }) => {
+      const mcpServers = params.resolveMcpServers ? await params.resolveMcpServers() : params.mcpServers
       const proc = new FakePiRpcProcess()
       proc.terminateOnDispose = true
       const header = JSON.parse(readFileSync(params.sessionPath!, 'utf8').split('\n')[0]!) as { id: string }
@@ -563,7 +629,7 @@ test('PiAcpAgent lifecycle: newSession, resumeSession reuse/replace, loadSession
         model: { provider: 'test', id: 'model', name: 'model', reasoning: false },
         thinkingLevel: 'off'
       }
-      spawned.push({ proc, mcpServers: params.mcpServers })
+      spawned.push({ proc, mcpServers })
       return proc
     }
     const forked = await agent.forkSession({ sessionId, cwd, mcpServers: [stdioServer] })
@@ -590,8 +656,9 @@ async function exerciseMcpOverAcpBridge(protocol: 'v1' | 'v2') {
   const originalSpawn = PiRpcProcess.spawn
   ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = async (params: {
     mcpServers?: readonly PiMcpServerEntry[]
+    resolveMcpServers?: () => Promise<readonly PiMcpServerEntry[]>
   }) => {
-    capturedEntries = params.mcpServers
+    capturedEntries = params.resolveMcpServers ? await params.resolveMcpServers() : params.mcpServers
     const proc = new FakePiRpcProcess()
     proc.terminateOnDispose = true
     const sessionId = `sess-${protocol}-acp-mcp`
@@ -794,7 +861,9 @@ test('resumeSession failure cleanup: evicts newly replaced child & clears mcpSer
   const originalSpawn = PiRpcProcess.spawn
   ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = async (params: {
     mcpServers?: readonly PiMcpServerEntry[]
+    resolveMcpServers?: () => Promise<readonly PiMcpServerEntry[]>
   }) => {
+    const mcpServers = params.resolveMcpServers ? await params.resolveMcpServers() : params.mcpServers
     const proc = new FakePiRpcProcess()
     proc.terminateOnDispose = true
     proc.state = {
@@ -806,7 +875,7 @@ test('resumeSession failure cleanup: evicts newly replaced child & clears mcpSer
     const hook = nextConfigureHook
     nextConfigureHook = undefined
     hook?.(proc)
-    spawned.push({ proc, mcpServers: params.mcpServers })
+    spawned.push({ proc, mcpServers })
     return proc
   }
 
@@ -962,6 +1031,165 @@ test('resumeSession failure cleanup: evicts newly replaced child & clears mcpSer
   } finally {
     await agent.disposeAndWait(500)
     ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = originalSpawn
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test(
+  'PiAcpAgent.newSession & forkSession: Pi < 1.8.0 rejects type: "acp" with UNSUPPORTED_PI_VERSION without starting a bridge',
+  { skip: process.platform === 'win32' },
+  async () => {
+    clearPiVersionCacheForTests()
+    const root = mkdtempSync(join(tmpdir(), 'pi-acp-mcp-old-pi-'))
+    const cwd = join(root, 'workspace')
+    const sessionDir = join(root, 'sessions')
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(sessionDir, { recursive: true })
+
+    const fakePi = join(root, 'pi-1-7-0')
+    writeFileSync(fakePi, '#!/bin/sh\nif [ "$1" = "--version" ]; then printf "1.7.0\\n"; exit 0; fi\nexit 1\n', 'utf8')
+    chmodSync(fakePi, 0o755)
+
+    const sourceId = 'src-old-pi'
+    const sourceFile = join(sessionDir, `2026-01-01T00-00-00-000Z_${sourceId}.jsonl`)
+    writeFileSync(
+      sourceFile,
+      JSON.stringify({
+        type: 'session',
+        version: 3,
+        id: sourceId,
+        timestamp: '2026-01-01T00:00:00.000Z',
+        cwd
+      }) + '\n',
+      'utf8'
+    )
+
+    const previousPiCommand = process.env.PI_ACP_PI_COMMAND
+    const previousSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR
+    process.env.PI_ACP_PI_COMMAND = fakePi
+    process.env.PI_CODING_AGENT_SESSION_DIR = sessionDir
+
+    let bridgeCalls = 0
+    const store = new SessionStore(join(root, 'store.json'))
+    store.upsert({ sessionId: sourceId, cwd, sessionFile: sourceFile })
+
+    const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()), store, {
+      adaptAcpMcpServer: async () => {
+        bridgeCalls += 1
+        return { url: 'http://127.0.0.1:49999/mcp', headers: [] }
+      }
+    })
+
+    const acpServer = { type: 'acp' as const, name: 'editor', serverId: 'srv-1' }
+    const assertUnsupportedVersion = (err: unknown): boolean => {
+      assert.ok(err instanceof RequestError)
+      assert.equal(err.code, -32603)
+      assert.deepEqual(err.data, { code: 'UNSUPPORTED_PI_VERSION' })
+      assert.match(err.message, /1\.8\.0/)
+      return true
+    }
+
+    try {
+      await agent.initialize({ protocolVersion: 1 })
+      await assert.rejects(() => agent.newSession({ cwd, mcpServers: [acpServer] }), assertUnsupportedVersion)
+      await assert.rejects(
+        () => agent.forkSession({ sessionId: sourceId, cwd, mcpServers: [acpServer] }),
+        assertUnsupportedVersion
+      )
+      await assert.rejects(
+        () => agent.loadSession({ sessionId: sourceId, cwd, mcpServers: [acpServer] }),
+        assertUnsupportedVersion
+      )
+      await assert.rejects(
+        () => agent.resumeSession({ sessionId: sourceId, cwd, mcpServers: [acpServer] }),
+        assertUnsupportedVersion
+      )
+      assert.equal(bridgeCalls, 0, 'MCP-over-ACP bridge must never start when Pi < 1.8.0')
+    } finally {
+      await agent.disposeAndWait(500)
+      if (previousPiCommand === undefined) delete process.env.PI_ACP_PI_COMMAND
+      else process.env.PI_ACP_PI_COMMAND = previousPiCommand
+      if (previousSessionDir === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR
+      else process.env.PI_CODING_AGENT_SESSION_DIR = previousSessionDir
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+)
+
+test('forkSession: deleting source while MCP bridge resolver is paused prevents spawning a Pi child', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-acp-fork-mcp-delete-race-'))
+  const cwd = join(root, 'workspace')
+  const sessionDir = join(root, 'sessions')
+  mkdirSync(cwd, { recursive: true })
+  mkdirSync(sessionDir, { recursive: true })
+
+  const sourceId = 'source-delete-during-mcp-resolve'
+  const sourceFile = join(sessionDir, `2026-01-01T00-00-00-000Z_${sourceId}.jsonl`)
+  writeFileSync(
+    sourceFile,
+    JSON.stringify({ type: 'session', version: 3, id: sourceId, timestamp: '2026-01-01T00:00:00.000Z', cwd }) + '\n'
+  )
+
+  let releaseBridge!: () => void
+  let bridgeEntered!: () => void
+  const bridgeGate = new Promise<void>(resolve => {
+    releaseBridge = resolve
+  })
+  const enteredBridge = new Promise<void>(resolve => {
+    bridgeEntered = resolve
+  })
+
+  let childLaunchCount = 0
+  const originalSpawn = PiRpcProcess.spawn
+  ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = async (params: {
+    resolveMcpServers?: () => Promise<readonly PiMcpServerEntry[]>
+  }) => {
+    await params.resolveMcpServers?.()
+    childLaunchCount += 1
+    throw new Error('Pi child must never launch after source deletion during MCP resolution')
+  }
+
+  const store = new SessionStore(join(root, 'store.json'))
+  store.upsert({ sessionId: sourceId, cwd, sessionFile: sourceFile })
+
+  const previousSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR
+  process.env.PI_CODING_AGENT_SESSION_DIR = sessionDir
+
+  const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()), store, {
+    adaptAcpMcpServer: async () => {
+      bridgeEntered()
+      await bridgeGate
+      return { url: 'http://127.0.0.1:49999/mcp', headers: [] }
+    }
+  })
+
+  try {
+    await agent.initialize({ protocolVersion: 1 })
+    const forkPromise = agent.forkSession({
+      sessionId: sourceId,
+      cwd,
+      mcpServers: [{ type: 'acp', name: 'editor', serverId: 'srv-1' }]
+    })
+    await enteredBridge
+
+    // Start deleting the source while the fork's MCP resolver is paused;
+    // release the resolver so the post-resolve source check aborts before child launch.
+    const deletePromise = agent.deleteSession({ sessionId: sourceId })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    releaseBridge()
+
+    await assert.rejects(
+      () => forkPromise,
+      (err: unknown) => err instanceof RequestError && (err.code === -32800 || err.code === -32002)
+    )
+    await deletePromise
+    assert.equal(childLaunchCount, 0, 'cancelled fork must never spawn a Pi child after source deletion')
+    assert.equal(existsSync(sourceFile), false, 'source session file must be deleted cleanly')
+  } finally {
+    await agent.disposeAndWait(500)
+    ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = originalSpawn
+    if (previousSessionDir === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR
+    else process.env.PI_CODING_AGENT_SESSION_DIR = previousSessionDir
     rmSync(root, { recursive: true, force: true })
   }
 })

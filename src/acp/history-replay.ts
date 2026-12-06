@@ -1,6 +1,6 @@
 import { RequestError, type ToolCallContent, type SessionUpdate } from '@agentclientprotocol/sdk/unstable'
 import type { AcpSessionNotification, AcpSessionUpdate } from './client.js'
-import { isValidAbsolutePath } from './paths.js'
+import { isWireAbsolutePath } from './paths.js'
 import { replayEntryId, replayUpdate } from './replay-entry-id.js'
 import type { PiAcpSession } from './session.js'
 import {
@@ -59,7 +59,7 @@ export async function replaySessionHistory({
 }: ReplayOptions): Promise<void> {
   const emitReplayed = (notification: AcpSessionNotification): Promise<void> =>
     sendUpdate({ sessionId: notification.sessionId, update: markReplayed(notification.update) })
-  const validCwd = isValidAbsolutePath(cwd) ? cwd : undefined
+  const validCwd = isWireAbsolutePath(cwd) ? cwd : undefined
   const emitReplayTerminalStart = async (terminalId: string, command: string | undefined): Promise<void> => {
     if (!supportsDisplayTerminals) return
     await emitReplayed({

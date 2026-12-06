@@ -1,6 +1,7 @@
 import type { ToolCallLocation, ToolKind } from '@agentclientprotocol/sdk/unstable'
 import { lstatSync, statSync } from 'node:fs'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
+import { hasControlChar } from '../paths.js'
 
 export function findUniqueLineNumber(text: string, needle: string): number | undefined {
   if (!needle) return undefined
@@ -25,24 +26,16 @@ export function getToolPath(args: unknown): string | undefined {
   return undefined
 }
 
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i)
-    if (code <= 0x1f || code === 0x7f) return true
-  }
-  return false
-}
-
 /**
  * Resolve a tool-supplied path against `cwd`, rejecting blank strings, NUL or
  * control characters, and anything that fails to resolve to an absolute path.
  */
 export function resolveValidToolPath(rawPath: string | undefined, cwd: string): string | undefined {
-  if (!rawPath || !rawPath.trim() || hasControlChars(rawPath)) return undefined
-  if (hasControlChars(cwd)) return undefined
+  if (!rawPath || !rawPath.trim() || hasControlChar(rawPath)) return undefined
+  if (hasControlChar(cwd)) return undefined
   try {
     const resolvedPath = isAbsolute(rawPath) ? rawPath : resolvePath(cwd, rawPath)
-    return resolvedPath && isAbsolute(resolvedPath) && !hasControlChars(resolvedPath) ? resolvedPath : undefined
+    return resolvedPath && isAbsolute(resolvedPath) && !hasControlChar(resolvedPath) ? resolvedPath : undefined
   } catch {
     return undefined
   }

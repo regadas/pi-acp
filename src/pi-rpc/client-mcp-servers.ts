@@ -14,6 +14,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { isPlainObject } from './protocol.js'
 
 /**
  * Private one-shot JSON file path passed to the pi child via env carrying
@@ -70,25 +71,21 @@ export type ClientMcpAcpServerSpec = {
 /** Canonical normalized client MCP server list used for change detection on resume. */
 export type ClientMcpServerSpec = ClientMcpStdioServerSpec | ClientMcpHttpServerSpec | ClientMcpAcpServerSpec
 
-function nameValuesEqual(a: readonly ClientMcpNameValue[], b: readonly ClientMcpNameValue[]): boolean {
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) {
-    if (a[i]!.name !== b[i]!.name || a[i]!.value !== b[i]!.value) return false
-  }
-  return true
-}
-
-function httpHeadersEqual(a: readonly ClientMcpNameValue[], b: readonly ClientMcpNameValue[]): boolean {
+function nameValuesEqual(
+  a: readonly ClientMcpNameValue[],
+  b: readonly ClientMcpNameValue[],
+  caseInsensitive = false
+): boolean {
   if (a.length !== b.length) return false
   const map = new Map<string, string>()
   for (const item of a) {
-    const key = item.name.toLowerCase()
+    const key = caseInsensitive ? item.name.toLowerCase() : item.name
     if (map.has(key)) return false
     map.set(key, item.value)
   }
   const seen = new Set<string>()
   for (const item of b) {
-    const key = item.name.toLowerCase()
+    const key = caseInsensitive ? item.name.toLowerCase() : item.name
     if (seen.has(key) || !map.has(key) || map.get(key) !== item.value) return false
     seen.add(key)
   }
@@ -103,6 +100,20 @@ function stringsEqual(a: readonly string[], b: readonly string[]): boolean {
   return true
 }
 
+function clientMcpServerSpecEqual(x: ClientMcpServerSpec, y: ClientMcpServerSpec): boolean {
+  if (x.type !== y.type || x.name !== y.name) return false
+  if (x.type === 'stdio' && y.type === 'stdio') {
+    return x.command === y.command && stringsEqual(x.args, y.args) && nameValuesEqual(x.env, y.env)
+  }
+  if (x.type === 'http' && y.type === 'http') {
+    return x.url === y.url && nameValuesEqual(x.headers, y.headers, true)
+  }
+  if (x.type === 'acp' && y.type === 'acp') {
+    return x.serverId === y.serverId
+  }
+  return false
+}
+
 export function clientMcpServerSpecsEqual(
   a?: readonly ClientMcpServerSpec[],
   b?: readonly ClientMcpServerSpec[]
@@ -110,19 +121,18 @@ export function clientMcpServerSpecsEqual(
   const left = a ?? []
   const right = b ?? []
   if (left.length !== right.length) return false
-  for (let i = 0; i < left.length; i++) {
-    const x = left[i]!
-    const y = right[i]!
-    if (x.type !== y.type || x.name !== y.name) return false
-    if (x.type === 'stdio' && y.type === 'stdio') {
-      if (x.command !== y.command || !stringsEqual(x.args, y.args) || !nameValuesEqual(x.env, y.env)) return false
-    } else if (x.type === 'http' && y.type === 'http') {
-      if (x.url !== y.url || !httpHeadersEqual(x.headers, y.headers)) return false
-    } else if (x.type === 'acp' && y.type === 'acp') {
-      if (x.serverId !== y.serverId) return false
-    }
+  const byName = new Map<string, ClientMcpServerSpec>()
+  for (const spec of left) {
+    if (byName.has(spec.name)) return false
+    byName.set(spec.name, spec)
   }
-  return true
+  const seen = new Set<string>()
+  for (const spec of right) {
+    const match = byName.get(spec.name)
+    if (!match || seen.has(spec.name) || !clientMcpServerSpecEqual(match, spec)) return false
+    seen.add(spec.name)
+  }
+  return seen.size === byName.size
 }
 
 /**
@@ -155,12 +165,8 @@ export function writeClientMcpServersFile(entries: readonly PiMcpServerEntry[]):
   }
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function parseStringRecord(value: unknown): Record<string, string> | undefined {
-  if (!isPlainRecord(value)) return undefined
+  if (!isPlainObject(value)) return undefined
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(value)) {
     if (k === '__proto__' || typeof v !== 'string') return undefined
@@ -170,9 +176,9 @@ function parseStringRecord(value: unknown): Record<string, string> | undefined {
 }
 
 function parsePiMcpServerEntry(raw: unknown): PiMcpServerEntry | undefined {
-  if (!isPlainRecord(raw)) return undefined
+  if (!isPlainObject(raw)) return undefined
   if (typeof raw.name !== 'string' || !raw.name) return undefined
-  if (!isPlainRecord(raw.config)) return undefined
+  if (!isPlainObject(raw.config)) return undefined
   const cfg = raw.config
   const hasCommand = cfg.command !== undefined
   const hasUrl = cfg.url !== undefined

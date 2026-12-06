@@ -105,10 +105,14 @@ export function piRecord(value: unknown): Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {}
 }
 
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
 /** Decode untrusted NDJSON once; malformed records are ignored explicitly. */
 export function decodePiRecord(value: unknown): DecodedPiRecord | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-  const record = value as Record<string, unknown>
+  if (!isPlainObject(value)) return null
+  const record = value
   if (record.type === 'response') {
     if (typeof record.command !== 'string' || typeof record.success !== 'boolean') return null
     return {

@@ -5,6 +5,8 @@ import { killProcessTree, killPosixProcessGroup } from './process-tree.js'
 
 /** Owned ACP completion needs awaited agent_before_settle boundaries and delivered, retained system-prompt sections on extension-triggered runs. */
 export const MIN_PI_VERSION = '1.2.0'
+/** MCP-over-ACP (`type: "acp"`) requires Pi's stateless MCP 2026-07-28 HTTP client. */
+export const MIN_STATELESS_MCP_PI_VERSION = '1.8.0'
 const MIN_PI_REASON =
   'awaited `agent_before_settle` boundaries and system-prompt section delivery on extension-triggered runs'
 
@@ -341,6 +343,14 @@ function versionProbeCacheKey(
   // Default-discovery PATH resolution is the adapter's trusted entry point:
   // only a concrete entry shares its probe across cwds.
   return isConcretePiEntry(resolved) ? [resolved, defaultCommand] : [resolved, cwd, defaultCommand]
+}
+
+export function assertStatelessMcpPiVersion(detectedVersion: string | null): void {
+  if (detectedVersion !== null && comparePiVersions(detectedVersion, MIN_STATELESS_MCP_PI_VERSION) < 0) {
+    throw new PiVersionError(
+      `MCP-over-ACP (type: "acp") requires pi >= ${MIN_STATELESS_MCP_PI_VERSION} for stateless MCP 2026-07-28 support (found pi ${detectedVersion}).`
+    )
+  }
 }
 
 export function assertSupportedPiVersion(

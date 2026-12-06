@@ -12,6 +12,10 @@ import { piRecord } from '../pi-rpc/protocol.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { sessionPathsEquivalent } from './session-cwd.js'
 import { forkPiSessionFile, toForkRequestError, unlinkIfPresent } from './session-fork.js'
+import { SessionStore } from './session-store.js'
+import { resolveSessionDirectory } from './session-repository.js'
+import { PiAcpSession } from './session.js'
+import { toRequestError } from './session-errors.js'
 
 async function existingRegularFilesEquivalent(left: string, right: string): Promise<boolean> {
   try {
@@ -21,10 +25,6 @@ async function existingRegularFilesEquivalent(left: string, right: string): Prom
     return false
   }
 }
-import { SessionStore } from './session-store.js'
-import { resolveSessionDirectory } from './session-repository.js'
-import { PiAcpSession } from './session.js'
-import { toRequestError } from './session-errors.js'
 
 type SessionCreateParams = {
   cwd: string
@@ -51,8 +51,10 @@ type SessionCreateParams = {
   systemPrompt?: ClientSystemPrompt
   /** Normalized client MCP server specs for change detection on resume. */
   mcpServerSpecs?: readonly ClientMcpServerSpec[]
-  /** Resolved client MCP server configs passed to the pi child on spawn. */
-  mcpServers?: readonly PiMcpServerEntry[]
+  /** Deferred client MCP server resolver invoked only after Pi version checks pass. */
+  resolveMcpServers?: () => Promise<readonly PiMcpServerEntry[]>
+  /** True when deferred MCP servers require Pi >= 1.8.0 stateless MCP 2026-07-28 support. */
+  requiresStatelessMcp?: boolean
 }
 
 export class SessionManager {
@@ -181,7 +183,8 @@ export class SessionManager {
     piCommand?: string
     additionalDirectories?: readonly string[]
     systemPrompt?: ClientSystemPrompt
-    mcpServers?: readonly PiMcpServerEntry[]
+    resolveMcpServers?: () => Promise<readonly PiMcpServerEntry[]>
+    requiresStatelessMcp?: boolean
   }): Promise<PiRpcProcess> {
     // Refuse before a child exists. A caller can reach this point long after
     // teardown began -- a restore parked on {@link waitForRetiredProcesses} is
@@ -202,7 +205,7 @@ export class SessionManager {
       onProcess: proc => this.own(proc)
     }).catch((e: unknown) => {
       // One mapping for every caller: a spawn failure reaches ACP as internalError.
-      if (e instanceof PiRpcSpawnError) throw RequestError.internalError({ code: e.code }, e.message)
+      if (e instanceof PiRpcSpawnError) throw RequestError.internalError(e.code ? { code: e.code } : {}, e.message)
       throw e
     })
 
@@ -382,7 +385,8 @@ export class SessionManager {
       piCommand: params.piCommand,
       ...(params.additionalDirectories?.length ? { additionalDirectories: params.additionalDirectories } : {}),
       ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
-      ...(params.mcpServers?.length ? { mcpServers: params.mcpServers } : {})
+      ...(params.resolveMcpServers ? { resolveMcpServers: params.resolveMcpServers } : {}),
+      ...(params.requiresStatelessMcp ? { requiresStatelessMcp: true } : {})
     })
     this.assertNotDisposed(proc)
 
@@ -564,7 +568,8 @@ export class SessionManager {
             piCommand: params.piCommand,
             ...(params.additionalDirectories?.length ? { additionalDirectories: params.additionalDirectories } : {}),
             ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
-            ...(params.mcpServers?.length ? { mcpServers: params.mcpServers } : {})
+            ...(params.resolveMcpServers ? { resolveMcpServers: params.resolveMcpServers } : {}),
+            ...(params.requiresStatelessMcp ? { requiresStatelessMcp: true } : {})
           })
         } catch (error) {
           if (!(await unlinkIfPresent(sessionFile))) deferredFenceRelease = true

@@ -1,8 +1,9 @@
 import { constants, createReadStream, existsSync, type Stats } from 'node:fs'
-import { open, readdir, stat, unlink } from 'node:fs/promises'
+import { open, readdir, stat, unlink, type FileHandle } from 'node:fs/promises'
 import { join, isAbsolute, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { appendPathSegments } from '../pi-rpc/raw-path.js'
+import { isPlainObject } from '../pi-rpc/protocol.js'
 import { getAgentDir, getGlobalPiSettings, getMergedPiSettings } from './pi-settings.js'
 import { directoriesAlias, directoryKey, type DirectoryKey } from './session-cwd.js'
 import { SessionStore, boundedAll, type StoredSession } from './session-store.js'
@@ -65,7 +66,80 @@ export function resolveSessionDirectory(
   return { path: defaultSessionDirectory(cwd, agentDir), custom: false }
 }
 
-type HeaderReadResult = { status: 'missing' } | { status: 'oversized' } | { status: 'ok'; line: string }
+export type BoundedHeaderLine = { status: 'oversized' } | { status: 'ok'; line: string; headerEnd: number }
+
+export type ParsedSessionHeader = Record<string, unknown> & {
+  type: 'session'
+  id: string
+  cwd: string
+}
+
+export type SessionHeaderParseResult =
+  | { ok: true; header: ParsedSessionHeader }
+  | { ok: false; reason: 'empty' | 'invalid-json' | 'not-object' | 'invalid-fields' }
+
+/**
+ * Reads the first LF-delimited JSONL header line from an open regular file,
+ * capping the scan at 1 MiB and returning the byte offset where the body begins.
+ */
+export async function readBoundedSessionHeader(
+  handle: FileHandle,
+  maxBytes = HEADER_LIMIT
+): Promise<BoundedHeaderLine> {
+  const chunks: Buffer[] = []
+  let offset = 0
+  const limit = Math.min(maxBytes, HEADER_LIMIT)
+
+  while (offset < limit) {
+    const chunkSize = Math.min(HEADER_CHUNK_SIZE, limit - offset)
+    const buffer = Buffer.allocUnsafe(chunkSize)
+    const { bytesRead } = await handle.read(buffer, 0, chunkSize, offset)
+    if (bytesRead === 0) break
+    const view = buffer.subarray(0, bytesRead)
+    const newline = view.indexOf(0x0a)
+    if (newline >= 0) {
+      chunks.push(view.subarray(0, newline))
+      return {
+        status: 'ok',
+        line: (chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks)).toString('utf8'),
+        headerEnd: offset + newline + 1
+      }
+    }
+    chunks.push(view)
+    offset += bytesRead
+  }
+
+  if (offset >= HEADER_LIMIT) return { status: 'oversized' }
+  return {
+    status: 'ok',
+    line: (chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, offset)).toString('utf8'),
+    headerEnd: offset
+  }
+}
+
+export function parseValidatedSessionHeader(line: string): SessionHeaderParseResult {
+  const trimmed = line.trim()
+  if (!trimmed) return { ok: false, reason: 'empty' }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return { ok: false, reason: 'invalid-json' }
+  }
+  if (!isPlainObject(parsed)) return { ok: false, reason: 'not-object' }
+  if (
+    parsed.type !== 'session' ||
+    typeof parsed.id !== 'string' ||
+    !parsed.id.trim() ||
+    typeof parsed.cwd !== 'string' ||
+    !parsed.cwd
+  ) {
+    return { ok: false, reason: 'invalid-fields' }
+  }
+  return { ok: true, header: parsed as ParsedSessionHeader }
+}
+
+type HeaderReadResult = { status: 'missing' } | BoundedHeaderLine
 
 function headerError(code: string, message: string): NodeJS.ErrnoException {
   const error = new Error(message) as NodeJS.ErrnoException
@@ -78,25 +152,11 @@ async function readHeaderLine(path: string): Promise<HeaderReadResult> {
   try {
     // O_NONBLOCK prevents hanging on FIFOs before the regular-file check below.
     handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
-    if (!(await handle.stat()).isFile()) {
+    const fileStat = await handle.stat()
+    if (!fileStat.isFile()) {
       throw headerError('ENOTREG', 'Session file is not a regular file')
     }
-    const chunks: Buffer[] = []
-    let length = 0
-    while (length < HEADER_LIMIT) {
-      const buffer = Buffer.allocUnsafe(Math.min(HEADER_CHUNK_SIZE, HEADER_LIMIT - length))
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, length)
-      if (bytesRead === 0) break
-      const chunk = buffer.subarray(0, bytesRead)
-      const newline = chunk.indexOf(0x0a)
-      chunks.push(newline < 0 ? chunk : chunk.subarray(0, newline))
-      if (newline >= 0) {
-        return { status: 'ok', line: (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)).toString('utf8') }
-      }
-      length += bytesRead
-    }
-    if (length >= HEADER_LIMIT) return { status: 'oversized' }
-    return { status: 'ok', line: (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, length)).toString('utf8') }
+    return await readBoundedSessionHeader(handle)
   } catch (error) {
     if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return { status: 'missing' }
     throw error
@@ -124,35 +184,13 @@ async function validatedHeader(
     if (strictMalformed) throw headerError('EMALFORMED', 'Session file header exceeds maximum size')
     return null
   }
-  const trimmed = result.line.trim()
-  if (!trimmed) {
-    if (strictMalformed) throw headerError('EMALFORMED', 'Session file is empty or missing header')
-    return null
-  }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(trimmed)
-  } catch {
-    if (strictMalformed) throw headerError('EMALFORMED', 'Session file header is not valid JSON')
-    return null
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    if (strictMalformed) throw headerError('EMALFORMED', 'Session file header must be a JSON object')
-    return null
-  }
-  const value = parsed as Record<string, unknown>
-  if (
-    value.type !== 'session' ||
-    typeof value.id !== 'string' ||
-    !value.id.trim() ||
-    typeof value.cwd !== 'string' ||
-    !value.cwd
-  ) {
+  const parsed = parseValidatedSessionHeader(result.line)
+  if (!parsed.ok) {
     if (strictMalformed) throw headerError('EMALFORMED', 'Session file header is malformed')
     return null
   }
-  if (requestedId !== undefined && value.id !== requestedId) return null
-  return { sessionId: value.id, cwd: value.cwd }
+  if (requestedId !== undefined && parsed.header.id !== requestedId) return null
+  return { sessionId: parsed.header.id, cwd: parsed.header.cwd }
 }
 
 function userMessageTitle(value: Record<string, unknown>): string | null {

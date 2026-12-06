@@ -83,6 +83,22 @@ async function assertThinkingLevelSupported(proc: PiRpcProcess, level: ThinkingL
   }
 }
 
+async function verifyAppliedState(
+  proc: PiRpcProcess,
+  label: string,
+  checkMismatch: (state: unknown) => string | undefined
+): Promise<unknown> {
+  let state: unknown
+  try {
+    state = await proc.getState()
+  } catch (e) {
+    throw RequestError.internalError({}, `Could not verify ${label}: ${String((e as Error)?.message ?? e)}`)
+  }
+  const mismatch = checkMismatch(state)
+  if (mismatch) throw RequestError.internalError({}, mismatch)
+  return state
+}
+
 /**
  * Apply a thinking level and verify it against pi's authoritative post-write
  * state. pi clamps unsupported levels silently (e.g. after a concurrent model
@@ -93,25 +109,13 @@ export async function applyThinkingLevel(proc: PiRpcProcess, level: ThinkingLeve
   await assertThinkingLevelSupported(proc, level)
   await proc.setThinkingLevel(level)
 
-  let state: unknown
-  try {
-    state = await proc.getState()
-  } catch (e) {
-    throw RequestError.internalError(
-      {},
-      `Could not verify the thinking level after set_thinking_level: ${String((e as Error)?.message ?? e)}`
-    )
-  }
-
-  const applied = piRecord(state).thinkingLevel
-  if (applied !== level) {
-    throw RequestError.internalError(
-      {},
-      `pi did not apply thinking level ${level} (current: ${typeof applied === 'string' ? applied : 'unknown'})`
-    )
-  }
-
-  return state
+  return verifyAppliedState(proc, 'the thinking level after set_thinking_level', state => {
+    const applied = piRecord(state).thinkingLevel
+    if (applied !== level) {
+      return `pi did not apply thinking level ${level} (current: ${typeof applied === 'string' ? applied : 'unknown'})`
+    }
+    return undefined
+  })
 }
 
 type ThoughtLevelState = {
@@ -308,25 +312,13 @@ export async function applyAutoCompaction(proc: PiRpcProcess, enabled: boolean):
 
   await proc.setAutoCompaction(enabled)
 
-  let state: unknown
-  try {
-    state = await proc.getState()
-  } catch (e) {
-    throw RequestError.internalError(
-      {},
-      `Could not verify auto-compaction after set_auto_compaction: ${String((e as Error)?.message ?? e)}`
-    )
-  }
-
-  const applied = piRecord(state).autoCompactionEnabled
-  if (applied !== enabled) {
-    throw RequestError.internalError(
-      {},
-      `pi did not apply auto-compaction=${String(enabled)} (current: ${typeof applied === 'boolean' ? String(applied) : 'unknown'})`
-    )
-  }
-
-  return state
+  return verifyAppliedState(proc, 'auto-compaction after set_auto_compaction', state => {
+    const applied = piRecord(state).autoCompactionEnabled
+    if (applied !== enabled) {
+      return `pi did not apply auto-compaction=${String(enabled)} (current: ${typeof applied === 'boolean' ? String(applied) : 'unknown'})`
+    }
+    return undefined
+  })
 }
 
 /**
@@ -363,23 +355,14 @@ export async function applySessionModel(proc: PiRpcProcess, requestedModelId: st
 
   await proc.setModel(provider, modelId)
 
-  let state: unknown
-  try {
-    state = await proc.getState()
-  } catch (e) {
-    throw RequestError.internalError(
-      {},
-      `Could not verify the model after set_model: ${String((e as Error)?.message ?? e)}`
-    )
-  }
-
-  const appliedModel = piRecord(piRecord(state).model)
-  const appliedProvider = String(appliedModel.provider ?? '').trim()
-  const appliedId = String(appliedModel.id ?? '').trim()
-  if (appliedProvider !== provider || appliedId !== modelId) {
-    const current = appliedProvider && appliedId ? `${appliedProvider}/${appliedId}` : 'unknown'
-    throw RequestError.internalError({}, `pi did not apply model ${provider}/${modelId} (current: ${current})`)
-  }
-
-  return state
+  return verifyAppliedState(proc, 'the model after set_model', state => {
+    const appliedModel = piRecord(piRecord(state).model)
+    const appliedProvider = String(appliedModel.provider ?? '').trim()
+    const appliedId = String(appliedModel.id ?? '').trim()
+    if (appliedProvider !== provider || appliedId !== modelId) {
+      const current = appliedProvider && appliedId ? `${appliedProvider}/${appliedId}` : 'unknown'
+      return `pi did not apply model ${provider}/${modelId} (current: ${current})`
+    }
+    return undefined
+  })
 }

@@ -22,6 +22,7 @@ import {
   PiRpcProcess,
   PiRpcClosedError,
   PiRpcRequestTimeoutError,
+  PiRpcSpawnError,
   type PiRpcEvent,
   type PiRpcTermination
 } from '../../src/pi-rpc/process.js'
@@ -1847,6 +1848,70 @@ test(
     } finally {
       if (previousMcp === undefined) delete process.env.PI_ACP_MCP_SERVERS_FILE
       else process.env.PI_ACP_MCP_SERVERS_FILE = previousMcp
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+)
+
+test(
+  'PiRpcProcess.spawn fails closed with UNSUPPORTED_PI_VERSION on Pi < 1.8.0 for stateless MCP 2026-07-28 without invoking resolveMcpServers',
+  { skip: isWindows },
+  async () => {
+    clearPiVersionCacheForTests()
+    const dir = mkdtempSync(join(tmpdir(), 'pi-acp-mcp-ver-'))
+    const stub = join(dir, 'pi-1-7-0')
+    writeFileSync(stub, '#!/bin/sh\nif [ "$1" = "--version" ]; then printf "1.7.0\\n"; exit 0; fi\nexit 1\n', 'utf8')
+    chmodSync(stub, 0o755)
+
+    try {
+      // Direct mcpServers with protocol 2026-07-28 fails closed
+      await assert.rejects(
+        () =>
+          PiRpcProcess.spawn({
+            cwd: dir,
+            piCommand: stub,
+            mcpServers: [
+              {
+                name: 'editor',
+                config: { url: 'http://127.0.0.1:49999/mcp', protocol: '2026-07-28' }
+              }
+            ]
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof PiRpcSpawnError)
+          assert.equal(err.code, 'UNSUPPORTED_PI_VERSION')
+          assert.match(err.message, /1\.8\.0/)
+          return true
+        }
+      )
+
+      // Deferred resolveMcpServers + requiresStatelessMcp fails BEFORE invoking resolver
+      let resolverCalls = 0
+      await assert.rejects(
+        () =>
+          PiRpcProcess.spawn({
+            cwd: dir,
+            piCommand: stub,
+            requiresStatelessMcp: true,
+            resolveMcpServers: async () => {
+              resolverCalls += 1
+              return [
+                {
+                  name: 'editor',
+                  config: { url: 'http://127.0.0.1:49999/mcp', protocol: '2026-07-28' }
+                }
+              ]
+            }
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof PiRpcSpawnError)
+          assert.equal(err.code, 'UNSUPPORTED_PI_VERSION')
+          assert.match(err.message, /1\.8\.0/)
+          return true
+        }
+      )
+      assert.equal(resolverCalls, 0, 'resolveMcpServers must not be called when Pi < 1.8.0')
+    } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   }

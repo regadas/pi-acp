@@ -15,16 +15,20 @@ export function getPiAcpSessionMapPath(): string {
   return join(getPiAcpDir(), 'session-map.json')
 }
 
+export function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
 /**
  * Validates that a wire string is an absolute POSIX (`/…`) or Windows drive
  * (`C:\…`, `C:/…`) or UNC (`\\host\share…`) path with no ASCII control chars.
  */
-export function isValidAbsolutePath(value: unknown): value is string {
-  if (typeof value !== 'string' || !value) return false
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i)
-    if (code <= 0x1f || code === 0x7f) return false
-  }
+export function isWireAbsolutePath(value: unknown): value is string {
+  if (typeof value !== 'string' || !value || hasControlChar(value)) return false
   if (value.startsWith('/')) return true
   if (/^[A-Za-z]:[\\/]/.test(value)) return true
   if (/^\\\\[^\\/]+[\\/][^\\/]+/.test(value)) return true

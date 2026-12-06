@@ -17,10 +17,10 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import type { RequestError } from '@agentclientprotocol/sdk/unstable'
 import { PiAcpAgent } from '../../src/acp/agent.js'
-import { forkPiSessionFile } from '../../src/acp/session-fork.js'
+import { forkPiSessionFile, toForkRequestError } from '../../src/acp/session-fork.js'
 import { defaultSessionDirectory, resolveSessionDirectory } from '../../src/acp/session-repository.js'
 import { SessionStore } from '../../src/acp/session-store.js'
-import { PiRpcProcess } from '../../src/pi-rpc/process.js'
+import { PiRpcProcess, PiRpcSpawnError } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
 let oldAgentDir: string | undefined
@@ -188,8 +188,9 @@ test('forkPiSessionFile: handles header-only source, rejects corrupt headers, ID
   for (const [name, content] of [
     ['empty', ''],
     ['invalid-json', '{not json\n'],
-    ['wrong-type', JSON.stringify({ type: 'message', id: 'x' }) + '\n'],
-    ['empty-id', JSON.stringify({ type: 'session', id: '   ' }) + '\n']
+    ['wrong-type', JSON.stringify({ type: 'message', id: 'x', cwd: tempRoot }) + '\n'],
+    ['empty-id', JSON.stringify({ type: 'session', id: '   ', cwd: tempRoot }) + '\n'],
+    ['missing-cwd', JSON.stringify({ type: 'session', id: 'x' }) + '\n']
   ] as const) {
     const badFile = join(tempRoot, `bad-${name}.jsonl`)
     writeFileSync(badFile, content, 'utf8')
@@ -1221,6 +1222,59 @@ test('PiAcpAgent.forkSession: opening fork stays invisible to listSessions, hasS
     await agent.disposeAndWait(500)
     assert.equal(existsSync(forkedPath!), false, 'deferred unlink removed fork file after exit')
     assert.equal(store.get(forkedId!), null)
+  } finally {
+    await agent.disposeAndWait(500)
+    ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = originalSpawn
+  }
+})
+
+test('PiAcpAgent.forkSession & toForkRequestError: preserves PiRpcSpawnError messages and codes', async () => {
+  const spawnErr = new PiRpcSpawnError('Unsupported pi version 1.7.0; requires pi >= 1.8.0.', {
+    code: 'UNSUPPORTED_PI_VERSION'
+  })
+  const mapped = toForkRequestError(spawnErr)
+  assert.equal(mapped.code, -32603)
+  assert.match(mapped.message, /Unsupported pi version 1\.7\.0; requires pi >= 1\.8\.0\./)
+  assert.deepEqual(mapped.data, { code: 'UNSUPPORTED_PI_VERSION' })
+
+  const noCodeErr = toForkRequestError(new PiRpcSpawnError('Could not start pi (command: pi).'))
+  assert.equal(noCodeErr.code, -32603)
+  assert.match(noCodeErr.message, /Could not start pi \(command: pi\)\./)
+  assert.deepEqual(noCodeErr.data, {})
+
+  const cwd = join(tempRoot, 'workspace-spawn-err')
+  mkdirSync(cwd, { recursive: true })
+  const sourceId = 'source-spawn-err'
+  const sourceFile = join(resolveSessionDirectory(cwd).path, `2026-01-01T00-00-00-000Z_${sourceId}.jsonl`)
+  writeSessionJsonl(sourceFile, [
+    JSON.stringify({ type: 'session', version: 3, id: sourceId, timestamp: '2026-01-01T00:00:00.000Z', cwd })
+  ])
+
+  const store = new SessionStore()
+  store.upsert({ sessionId: sourceId, cwd, sessionFile: sourceFile })
+
+  let forkedPath: string | undefined
+  const originalSpawn = PiRpcProcess.spawn
+  ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = async (params: { sessionPath?: string }) => {
+    forkedPath = params.sessionPath
+    throw spawnErr
+  }
+
+  const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()), store)
+  try {
+    await agent.initialize({ protocolVersion: 1 })
+    await assert.rejects(
+      () => agent.forkSession({ sessionId: sourceId, cwd, mcpServers: [] }),
+      (err: unknown) => {
+        const reqErr = err as RequestError
+        assert.equal(reqErr.code, -32603)
+        assert.match(reqErr.message, /Unsupported pi version 1\.7\.0; requires pi >= 1\.8\.0\./)
+        assert.deepEqual(reqErr.data, { code: 'UNSUPPORTED_PI_VERSION' })
+        return true
+      }
+    )
+    assert.ok(forkedPath)
+    assert.equal(existsSync(forkedPath!), false, 'fork file is cleaned up on spawn error')
   } finally {
     await agent.disposeAndWait(500)
     ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = originalSpawn

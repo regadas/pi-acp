@@ -1,4 +1,4 @@
-import { methods, type AgentContext } from '@agentclientprotocol/sdk/unstable'
+import { methods, RequestError, type AgentContext } from '@agentclientprotocol/sdk/unstable'
 import type {
   CreateElicitationRequest,
   CreateElicitationResponse,
@@ -63,5 +63,71 @@ export class ClientConnection implements AcpClient {
 
   createElicitation(params: CreateElicitationRequest, options?: RequestOptions): Promise<CreateElicitationResponse> {
     return this.ctx.request(methods.client.elicitation.create, params, options)
+  }
+}
+
+/**
+ * Connection-scoped ACP agent lifecycle + initialize state machine shared by
+ * v1 (`createPiAcpAgentApp`) and v2 (`createPiAcpV2AgentApp`).
+ */
+export function createAgentLifecycle<TAgent extends { dispose(): void }>(onAgent?: (agent: TAgent | null) => void) {
+  let active: TAgent | null = null
+  // `initializing` closes the race where two concurrent initialize requests
+  // both observed a false boolean.
+  let initializeState: 'uninitialized' | 'initializing' | 'initialized' = 'uninitialized'
+
+  const getAgent = (): TAgent => {
+    if (!active) throw RequestError.internalError({}, 'pi-acp agent is not connected')
+    return active
+  }
+
+  return {
+    getAgent,
+    getInitializedAgent(): TAgent {
+      const agent = getAgent()
+      if (initializeState !== 'initialized') {
+        throw RequestError.invalidRequest({}, 'Agent is not initialized: call initialize first')
+      }
+      return agent
+    },
+    attach(agent: TAgent, signal: AbortSignal, hooks?: { onDetach?: () => void; onAbort?: () => void }): void {
+      active = agent
+      initializeState = 'uninitialized'
+      onAgent?.(agent)
+
+      signal.addEventListener(
+        'abort',
+        () => {
+          if (active === agent) {
+            active = null
+            initializeState = 'uninitialized'
+            hooks?.onDetach?.()
+            onAgent?.(null)
+          }
+          hooks?.onAbort?.()
+          agent.dispose()
+        },
+        { once: true }
+      )
+    },
+    async runInitialize<T>(run: (agent: TAgent) => Promise<T>): Promise<T> {
+      if (initializeState !== 'uninitialized') {
+        throw RequestError.invalidRequest({}, 'Agent is already initializing or initialized')
+      }
+      const agent = getAgent()
+      initializeState = 'initializing'
+      try {
+        const response = await run(agent)
+        if (active !== agent) {
+          throw RequestError.requestCancelled({}, 'ACP connection closed during initialize')
+        }
+        initializeState = 'initialized'
+        return response
+      } catch (error) {
+        // Do not reset state belonging to a newer connection.
+        if (active === agent) initializeState = 'uninitialized'
+        throw error
+      }
+    }
   }
 }

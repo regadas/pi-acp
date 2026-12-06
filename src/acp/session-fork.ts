@@ -3,7 +3,9 @@ import { constants } from 'node:fs'
 import { mkdir, open, realpath, rename, stat, unlink, type FileHandle } from 'node:fs/promises'
 import { dirname, parse } from 'node:path'
 import { RequestError } from '@agentclientprotocol/sdk/unstable'
+import { PiRpcSpawnError } from '../pi-rpc/process.js'
 import { appendPathSegments } from '../pi-rpc/raw-path.js'
+import { parseValidatedSessionHeader, readBoundedSessionHeader } from './session-repository.js'
 import { SessionStoreCorruptError } from './session-store.js'
 
 async function resolvePhysicalPath(rawPath: string): Promise<string> {
@@ -26,13 +28,14 @@ export async function unlinkIfPresent(filePath: string): Promise<boolean> {
   }
 }
 
-const MAX_HEADER_BYTES = 1024 * 1024
-const HEADER_CHUNK_BYTES = 4096
 const COPY_CHUNK_BYTES = 64 * 1024
 const MAX_TAIL_BYTES = 16 * 1024 * 1024
 
 export function toForkRequestError(error: unknown, fallbackMessage = 'Failed to fork session'): RequestError {
   if (error instanceof RequestError) return error
+  if (error instanceof PiRpcSpawnError) {
+    return RequestError.internalError(error.code ? { code: error.code } : {}, error.message)
+  }
   if (error instanceof SessionStoreCorruptError) {
     return RequestError.internalError({}, 'Session store is corrupted')
   }
@@ -52,59 +55,20 @@ function stripTrailingCr(line: string): string {
 }
 
 function parseSessionHeader(line: string, sourceSessionId: string): Record<string, unknown> {
-  const normalized = stripTrailingCr(line)
-  if (!normalized.trim()) {
-    throw RequestError.internalError({}, 'Source session file is empty or missing header')
+  const parsed = parseValidatedSessionHeader(line)
+  if (!parsed.ok) {
+    const messages = {
+      empty: 'Source session file is empty or missing header',
+      'invalid-json': 'Source session file header is not valid JSON',
+      'not-object': 'Source session file header must be a JSON object',
+      'invalid-fields': 'Source session file header is missing required session type, id, or cwd'
+    } as const
+    throw RequestError.internalError({}, messages[parsed.reason])
   }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(normalized)
-  } catch {
-    throw RequestError.internalError({}, 'Source session file header is not valid JSON')
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw RequestError.internalError({}, 'Source session file header must be a JSON object')
-  }
-  const header = parsed as Record<string, unknown>
-  if (header.type !== 'session' || typeof header.id !== 'string' || !header.id.trim()) {
-    throw RequestError.internalError({}, 'Source session file header is missing required session type or id')
-  }
-  if (header.id !== sourceSessionId) {
+  if (parsed.header.id !== sourceSessionId) {
     throw RequestError.sessionNotFound(sourceSessionId)
   }
-  return header
-}
-
-async function readBoundedHeader(src: FileHandle, size: number): Promise<{ line: string; headerEnd: number }> {
-  const chunks: Buffer[] = []
-  let offset = 0
-  const limit = Math.min(size, MAX_HEADER_BYTES)
-
-  while (offset < limit) {
-    const chunkSize = Math.min(HEADER_CHUNK_BYTES, limit - offset)
-    const buf = Buffer.allocUnsafe(chunkSize)
-    const { bytesRead } = await src.read(buf, 0, chunkSize, offset)
-    if (bytesRead === 0) break
-    const view = buf.subarray(0, bytesRead)
-    const nl = view.indexOf(0x0a)
-    if (nl >= 0) {
-      chunks.push(view.subarray(0, nl))
-      return {
-        line: (chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks)).toString('utf8'),
-        headerEnd: offset + nl + 1
-      }
-    }
-    chunks.push(view)
-    offset += bytesRead
-  }
-
-  if (offset < size) {
-    throw RequestError.internalError({}, 'Source session file header exceeds maximum size')
-  }
-  return {
-    line: (chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, offset)).toString('utf8'),
-    headerEnd: offset
-  }
+  return parsed.header
 }
 
 async function readExact(src: FileHandle, buf: Buffer, position: number, length: number): Promise<void> {
@@ -328,7 +292,10 @@ export async function forkPiSessionFile(params: {
     let safeEnd: number
     let needsTrailingNewline: boolean
     try {
-      const headerRead = await readBoundedHeader(src, size)
+      const headerRead = await readBoundedSessionHeader(src, size)
+      if (headerRead.status === 'oversized') {
+        throw RequestError.internalError({}, 'Source session file header exceeds maximum size')
+      }
       headerLine = headerRead.line
       headerEnd = headerRead.headerEnd
       const bodyBounds = await computeSafeBodyEnd(src, headerEnd, size)

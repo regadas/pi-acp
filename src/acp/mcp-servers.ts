@@ -1,5 +1,7 @@
 import { RequestError } from '@agentclientprotocol/sdk/unstable'
 import type { ClientMcpNameValue, ClientMcpServerSpec, PiMcpServerEntry } from '../pi-rpc/client-mcp-servers.js'
+import { isPlainObject } from '../pi-rpc/protocol.js'
+import { hasControlChar } from './paths.js'
 import { isPlatformAbsolutePath } from './session-cwd.js'
 
 export const MAX_CLIENT_MCP_SERVERS = 64
@@ -12,84 +14,93 @@ const HTTP_HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
 const ENV_EXPANSION_PATTERN = /\$(?:\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*|[$!])/
 const HEADER_OR_LINE_BREAK_PATTERN = /[\r\n\0]/
 
-function hasControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i)
-    if (code <= 0x1f || code === 0x7f) return true
-  }
-  return false
-}
-
 export type AcpMcpServerAdapter = (server: {
   type: 'acp'
   name: string
   serverId: string
 }) => Promise<{ url: string; headers: ReadonlyArray<{ name: string; value: string }> }>
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function hasUnsafePiExpansion(value: string): boolean {
   return value.startsWith('!') || ENV_EXPANSION_PATTERN.test(value)
 }
 
-function normalizeHttpHeaders(raw: unknown, serverName: string): ClientMcpNameValue[] {
+type NameValueRule = {
+  readonly field: 'headers' | 'env'
+  readonly dataKey: 'header' | 'env'
+  readonly label: 'HTTP header' | 'environment variable'
+  readonly caseInsensitive: boolean
+  readonly validateName: (name: string, key: string) => string | undefined
+  readonly validateValue: (value: string) => string | undefined
+}
+
+const HTTP_HEADER_RULE: NameValueRule = {
+  field: 'headers',
+  dataKey: 'header',
+  label: 'HTTP header',
+  caseInsensitive: true,
+  validateName: (name, lower) => {
+    if (!HTTP_HEADER_NAME_PATTERN.test(name)) return 'has an invalid HTTP header name'
+    if (lower === '__proto__') return 'has a forbidden HTTP header name'
+    if (lower === 'mcp-session-id' || lower === 'mcp-protocol-version') {
+      return `must not set transport-owned header "${name}"`
+    }
+    return undefined
+  },
+  validateValue: value =>
+    HEADER_OR_LINE_BREAK_PATTERN.test(value) ? 'value must not contain CR, LF, or NUL bytes' : undefined
+}
+
+const STDIO_ENV_RULE: NameValueRule = {
+  field: 'env',
+  dataKey: 'env',
+  label: 'environment variable',
+  caseInsensitive: false,
+  validateName: name => {
+    if (!name || /[=\r\n\0]/.test(name)) return 'has an invalid environment variable name'
+    if (name === '__proto__') return 'has a forbidden environment variable name'
+    return undefined
+  },
+  validateValue: value => (value.includes('\0') ? 'value must not contain NUL bytes' : undefined)
+}
+
+function normalizeNameValuePairs(raw: unknown, serverName: string, rule: NameValueRule): ClientMcpNameValue[] {
   if (raw == null) return []
   if (!Array.isArray(raw)) {
-    throw RequestError.invalidParams({ name: serverName }, `mcpServers["${serverName}"].headers must be an array`)
+    throw RequestError.invalidParams({ name: serverName }, `mcpServers["${serverName}"].${rule.field} must be an array`)
   }
   const seen = new Set<string>()
-  const headers: ClientMcpNameValue[] = []
+  const pairs: ClientMcpNameValue[] = []
   for (let i = 0; i < raw.length; i++) {
     const item = raw[i]
     if (!isPlainObject(item) || typeof item.name !== 'string' || typeof item.value !== 'string') {
       throw RequestError.invalidParams(
         { name: serverName, index: i },
-        `mcpServers["${serverName}"].headers[${i}] must be a { name, value } string pair`
+        `mcpServers["${serverName}"].${rule.field}[${i}] must be a { name, value } string pair`
       )
     }
-    if (!HTTP_HEADER_NAME_PATTERN.test(item.name)) {
+    const key = rule.caseInsensitive ? item.name.toLowerCase() : item.name
+    const errorDetail =
+      rule.validateName(item.name, key) ??
+      rule.validateValue(item.value) ??
+      (hasUnsafePiExpansion(item.value)
+        ? 'value must not start with "!" or contain shell/env expansion syntax'
+        : undefined)
+    if (errorDetail) {
       throw RequestError.invalidParams(
-        { name: serverName, header: item.name },
-        `mcpServers["${serverName}"].headers[${i}] has an invalid HTTP header name`
+        { name: serverName, [rule.dataKey]: item.name },
+        `mcpServers["${serverName}"].${rule.field}[${i}] ${errorDetail}`
       )
     }
-    const lower = item.name.toLowerCase()
-    if (lower === '__proto__') {
+    if (seen.has(key)) {
       throw RequestError.invalidParams(
-        { name: serverName, header: item.name },
-        `mcpServers["${serverName}"].headers[${i}] has a forbidden HTTP header name`
+        { name: serverName, [rule.dataKey]: item.name },
+        `mcpServers["${serverName}"] contains duplicate ${rule.label} "${item.name}"`
       )
     }
-    if (lower === 'mcp-session-id' || lower === 'mcp-protocol-version') {
-      throw RequestError.invalidParams(
-        { name: serverName, header: item.name },
-        `mcpServers["${serverName}"].headers[${i}] must not set transport-owned header "${item.name}"`
-      )
-    }
-    if (HEADER_OR_LINE_BREAK_PATTERN.test(item.value)) {
-      throw RequestError.invalidParams(
-        { name: serverName, header: item.name },
-        `mcpServers["${serverName}"].headers[${i}] value must not contain CR, LF, or NUL bytes`
-      )
-    }
-    if (hasUnsafePiExpansion(item.value)) {
-      throw RequestError.invalidParams(
-        { name: serverName, header: item.name },
-        `mcpServers["${serverName}"].headers[${i}] value must not start with "!" or contain shell/env expansion syntax`
-      )
-    }
-    if (seen.has(lower)) {
-      throw RequestError.invalidParams(
-        { name: serverName, header: item.name },
-        `mcpServers["${serverName}"] contains duplicate HTTP header "${item.name}"`
-      )
-    }
-    seen.add(lower)
-    headers.push({ name: item.name, value: item.value })
+    seen.add(key)
+    pairs.push({ name: item.name, value: item.value })
   }
-  return headers
+  return pairs
 }
 
 function normalizeStdioArgs(raw: unknown, serverName: string): string[] {
@@ -109,57 +120,6 @@ function normalizeStdioArgs(raw: unknown, serverName: string): string[] {
     args.push(item)
   }
   return args
-}
-
-function normalizeStdioEnv(raw: unknown, serverName: string): ClientMcpNameValue[] {
-  if (raw == null) return []
-  if (!Array.isArray(raw)) {
-    throw RequestError.invalidParams({ name: serverName }, `mcpServers["${serverName}"].env must be an array`)
-  }
-  const seen = new Set<string>()
-  const env: ClientMcpNameValue[] = []
-  for (let i = 0; i < raw.length; i++) {
-    const item = raw[i]
-    if (!isPlainObject(item) || typeof item.name !== 'string' || typeof item.value !== 'string') {
-      throw RequestError.invalidParams(
-        { name: serverName, index: i },
-        `mcpServers["${serverName}"].env[${i}] must be a { name, value } string pair`
-      )
-    }
-    if (!item.name || /[=\r\n\0]/.test(item.name)) {
-      throw RequestError.invalidParams(
-        { name: serverName, env: item.name },
-        `mcpServers["${serverName}"].env[${i}] has an invalid environment variable name`
-      )
-    }
-    if (item.name === '__proto__') {
-      throw RequestError.invalidParams(
-        { name: serverName, env: item.name },
-        `mcpServers["${serverName}"].env[${i}] has a forbidden environment variable name`
-      )
-    }
-    if (item.value.includes('\0')) {
-      throw RequestError.invalidParams(
-        { name: serverName, env: item.name },
-        `mcpServers["${serverName}"].env[${i}] value must not contain NUL bytes`
-      )
-    }
-    if (hasUnsafePiExpansion(item.value)) {
-      throw RequestError.invalidParams(
-        { name: serverName, env: item.name },
-        `mcpServers["${serverName}"].env[${i}] value must not start with "!" or contain shell/env expansion syntax`
-      )
-    }
-    if (seen.has(item.name)) {
-      throw RequestError.invalidParams(
-        { name: serverName, env: item.name },
-        `mcpServers["${serverName}"] contains duplicate environment variable "${item.name}"`
-      )
-    }
-    seen.add(item.name)
-    env.push({ name: item.name, value: item.value })
-  }
-  return env
 }
 
 /**
@@ -247,7 +207,7 @@ export function normalizeClientMcpServers(raw: unknown): ClientMcpServerSpec[] {
       if (parsed.username || parsed.password) {
         throw RequestError.invalidParams({ name }, `mcpServers["${name}"].url must not contain embedded credentials`)
       }
-      const headers = normalizeHttpHeaders(entry.headers, name)
+      const headers = normalizeNameValuePairs(entry.headers, name, HTTP_HEADER_RULE)
       specs.push({ type: 'http', name, url, headers })
       continue
     }
@@ -281,7 +241,7 @@ export function normalizeClientMcpServers(raw: unknown): ClientMcpServerSpec[] {
         throw RequestError.invalidParams({ name }, `mcpServers["${name}"].command must be an absolute path`)
       }
       const args = normalizeStdioArgs(entry.args, name)
-      const env = normalizeStdioEnv(entry.env, name)
+      const env = normalizeNameValuePairs(entry.env, name, STDIO_ENV_RULE)
       specs.push({ type: 'stdio', name, command, args, env })
       continue
     }

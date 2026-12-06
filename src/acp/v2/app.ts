@@ -3,6 +3,7 @@ import { McpOverAcpHttpBridge } from '@agentclientprotocol/sdk/experimental/mcp-
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import { randomUUID } from 'node:crypto'
 import { PI_ACP_VERSION, PiAcpAgent } from '../agent.js'
+import { createAgentLifecycle } from '../client.js'
 import { V2ClientConnection } from './client.js'
 import type { SessionStore } from '../session-store.js'
 import {
@@ -44,9 +45,8 @@ export function createPiAcpV2AgentApp(opts?: {
   /** Injects the session store backing list/load/delete (tests use temp stores). */
   store?: SessionStore
 }): v2.AgentApp {
-  let active: PiAcpAgent | null = null
+  const lifecycle = createAgentLifecycle<PiAcpAgent>(opts?.onAgent)
   let conn: V2ClientConnection | null = null
-  let initializeState: 'uninitialized' | 'initializing' | 'initialized' = 'uninitialized'
   const mcpCaller = new v2.McpOverAcpCaller({ clientInfo: { name: 'pi-acp', version: PI_ACP_VERSION } })
   const mcpBridge = new McpOverAcpHttpBridge(mcpCaller)
   /**
@@ -82,22 +82,40 @@ export function createPiAcpV2AgentApp(opts?: {
    */
   const cancelGenerations = new Map<string, number>()
 
-  const getAgent = (): PiAcpAgent => {
-    if (!active) throw RequestError.internalError({}, 'pi-acp agent is not connected')
-    return active
-  }
-
-  const getInitializedAgent = (): PiAcpAgent => {
-    const agent = getAgent()
-    if (initializeState !== 'initialized') {
-      throw RequestError.invalidRequest({}, 'Agent is not initialized: call initialize first')
-    }
-    return agent
-  }
-
   const getConnection = (): V2ClientConnection => {
     if (!conn) throw RequestError.internalError({}, 'pi-acp agent is not connected')
     return conn
+  }
+
+  const withAvailableCommands = async <TRes, TOut>(
+    run: (onAvailableCommands: (commands: AvailableCommand[]) => void) => Promise<TRes>,
+    toResponse: (res: TRes, commands: AvailableCommand[] | undefined) => TOut
+  ): Promise<TOut> => {
+    let availableCommands: AvailableCommand[] | undefined
+    const response = await run(commands => {
+      availableCommands = commands
+    })
+    return toResponse(response, availableCommands)
+  }
+
+  const withClosingFence = async (
+    sessionId: string,
+    fn: (agent: PiAcpAgent) => Promise<unknown>
+  ): Promise<Record<string, never>> => {
+    const agent = lifecycle.getInitializedAgent()
+    closingCounts.set(sessionId, (closingCounts.get(sessionId) ?? 0) + 1)
+    closeGenerations.set(sessionId, (closeGenerations.get(sessionId) ?? 0) + 1)
+    try {
+      await fn(agent)
+      // Every prompt's wrapper finalization — its turn settled and its final
+      // updates flushed — precedes this acknowledgement.
+      await Promise.all(promptTails.get(sessionId) ?? [])
+    } finally {
+      const inFlight = (closingCounts.get(sessionId) ?? 1) - 1
+      if (inFlight === 0) closingCounts.delete(sessionId)
+      else closingCounts.set(sessionId, inFlight)
+    }
+    return {}
   }
 
   const currentForegroundState = (sessionId: string): v2.StateUpdate =>
@@ -141,103 +159,71 @@ export function createPiAcpV2AgentApp(opts?: {
         adaptAcpMcpServer: server => mcpBridge.toHttp(connection.client, server)
       })
       conn = client
-      active = agent
-      initializeState = 'uninitialized'
       promptTails.clear()
       promptCounts.clear()
       pendingFinals.clear()
       closingCounts.clear()
       closeGenerations.clear()
       cancelGenerations.clear()
-      opts?.onAgent?.(agent)
-
-      connection.signal.addEventListener(
-        'abort',
-        () => {
-          if (active === agent) {
-            active = null
-            conn = null
-            initializeState = 'uninitialized'
-            opts?.onAgent?.(null)
-          }
-          client.dispose()
-          agent.dispose()
+      lifecycle.attach(agent, connection.signal, {
+        onDetach: () => {
+          conn = null
         },
-        { once: true }
+        onAbort: () => {
+          client.dispose()
+        }
+      })
+    })
+    .onRequest(v2.methods.agent.initialize, ctx =>
+      lifecycle.runInitialize(async agent =>
+        toV2InitializeResponse(await agent.initialize(v1InitializeRequest(ctx.params)))
       )
-    })
-    .onRequest(v2.methods.agent.initialize, async ctx => {
-      if (initializeState !== 'uninitialized') {
-        throw RequestError.invalidRequest({}, 'Agent is already initializing or initialized')
-      }
-
-      const agent = getAgent()
-      initializeState = 'initializing'
-      try {
-        const response = await agent.initialize(v1InitializeRequest(ctx.params))
-        if (active !== agent) {
-          throw RequestError.requestCancelled({}, 'ACP connection closed during initialize')
-        }
-        initializeState = 'initialized'
-        return toV2InitializeResponse(response)
-      } catch (error) {
-        // Do not reset state belonging to a newer connection.
-        if (active === agent) initializeState = 'uninitialized'
-        throw error
-      }
-    })
-    .onRequest(v2.methods.agent.session.new, async ctx => {
-      let availableCommands: AvailableCommand[] | undefined
-      const response = await getInitializedAgent().newSession(v1NewSessionRequest(ctx.params), {
-        onAvailableCommands: commands => {
-          availableCommands = commands
-        }
-      })
-      return toV2NewSessionResponse(response, availableCommands)
-    })
-    .onRequest(v2.methods.agent.session.fork, async ctx => {
-      let availableCommands: AvailableCommand[] | undefined
-      const response = await getInitializedAgent().forkSession(v1ForkSessionRequest(ctx.params), {
-        onAvailableCommands: commands => {
-          availableCommands = commands
-        }
-      })
-      return toV2ForkSessionResponse(response, availableCommands)
-    })
-    .onRequest(v2.methods.agent.session.list, async ctx =>
-      toV2ListSessionsResponse(await getInitializedAgent().listSessions(ctx.params))
     )
-    .onRequest(v2.methods.agent.session.resume, async ctx => {
-      const agent = getInitializedAgent()
-      const restore = v1RestoreSessionRequest(ctx.params)
-      const client = getConnection()
-      let availableCommands: AvailableCommand[] | undefined
-      const onAvailableCommands = (commands: AvailableCommand[]) => {
-        availableCommands = commands
-      }
-      const currentStateUpdate = (): v2.SessionUpdate => ({
-        sessionUpdate: 'state_update',
-        ...currentForegroundState(ctx.params.sessionId)
-      })
-      if (restore.method === 'resume') {
-        const response = await agent.resumeSession(restore.request, { onAvailableCommands })
-        // v2 requires a current-state snapshot before the response (never replay_complete without replayFrom).
-        await send(ctx.params.sessionId, currentStateUpdate())
-        return toV2ResumeSessionResponse(response, availableCommands)
-      }
-      // Replay window entry and finalization are fenced inside loadSession so
-      // validation rejections never touch replay state and activeLoads stays
-      // held through replay_complete + state_update.
-      const response = await agent.loadSession(restore.request, {
-        onAvailableCommands,
-        runReplayWindow: body => client.replaying(ctx.params.sessionId, body, currentStateUpdate),
-        consumeBufferedLiveUpdates: updates => client.consumeBufferedLiveUpdates(ctx.params.sessionId, updates)
-      })
-      return toV2ResumeSessionResponse(response, availableCommands)
-    })
-    .onRequest(v2.methods.agent.session.setTitle, ctx => getInitializedAgent().setSessionTitle(ctx.params))
+    .onRequest(v2.methods.agent.session.new, ctx =>
+      withAvailableCommands(
+        onAvailableCommands =>
+          lifecycle.getInitializedAgent().newSession(v1NewSessionRequest(ctx.params), { onAvailableCommands }),
+        toV2NewSessionResponse
+      )
+    )
+    .onRequest(v2.methods.agent.session.fork, ctx =>
+      withAvailableCommands(
+        onAvailableCommands =>
+          lifecycle.getInitializedAgent().forkSession(v1ForkSessionRequest(ctx.params), { onAvailableCommands }),
+        toV2ForkSessionResponse
+      )
+    )
+    .onRequest(v2.methods.agent.session.list, async ctx =>
+      toV2ListSessionsResponse(await lifecycle.getInitializedAgent().listSessions(ctx.params))
+    )
+    .onRequest(v2.methods.agent.session.resume, ctx =>
+      withAvailableCommands(async onAvailableCommands => {
+        const agent = lifecycle.getInitializedAgent()
+        const restore = v1RestoreSessionRequest(ctx.params)
+        const client = getConnection()
+        const currentStateUpdate = (): v2.SessionUpdate => ({
+          sessionUpdate: 'state_update',
+          ...currentForegroundState(ctx.params.sessionId)
+        })
+        if (restore.method === 'resume') {
+          const response = await agent.resumeSession(restore.request, { onAvailableCommands })
+          // v2 requires a current-state snapshot before the response (never replay_complete without replayFrom).
+          await send(ctx.params.sessionId, currentStateUpdate())
+          return response
+        }
+        // Replay window entry and finalization are fenced inside loadSession so
+        // validation rejections never touch replay state and activeLoads stays
+        // held through replay_complete + state_update.
+        return agent.loadSession(restore.request, {
+          onAvailableCommands,
+          runReplayWindow: body => client.replaying(ctx.params.sessionId, body, currentStateUpdate),
+          consumeBufferedLiveUpdates: updates => client.consumeBufferedLiveUpdates(ctx.params.sessionId, updates)
+        })
+      }, toV2ResumeSessionResponse)
+    )
+    .onRequest(v2.methods.agent.session.setTitle, ctx => lifecycle.getInitializedAgent().setSessionTitle(ctx.params))
     .onRequest(v2.methods.agent.session.status, async ctx => {
-      const result = await getInitializedAgent().sessionStatus(ctx.params)
+      const result = await lifecycle.getInitializedAgent().sessionStatus(ctx.params)
       if (result.status === 'open') {
         return {
           status: 'open',
@@ -246,45 +232,19 @@ export function createPiAcpV2AgentApp(opts?: {
       }
       return { status: result.status }
     })
-    .onRequest(v2.methods.agent.session.close, async ctx => {
-      const agent = getInitializedAgent()
-      const sessionId = ctx.params.sessionId
-      closingCounts.set(sessionId, (closingCounts.get(sessionId) ?? 0) + 1)
-      closeGenerations.set(sessionId, (closeGenerations.get(sessionId) ?? 0) + 1)
-      try {
-        await agent.closeSession({ sessionId })
-        // Every prompt's wrapper finalization — its turn settled and its final
-        // updates flushed — precedes this acknowledgement.
-        await Promise.all(promptTails.get(sessionId) ?? [])
-      } finally {
-        const inFlight = (closingCounts.get(sessionId) ?? 1) - 1
-        if (inFlight === 0) closingCounts.delete(sessionId)
-        else closingCounts.set(sessionId, inFlight)
-      }
-      return {}
-    })
-    .onRequest(v2.methods.agent.session.delete, async ctx => {
-      const agent = getInitializedAgent()
-      const sessionId = ctx.params.sessionId
-      closingCounts.set(sessionId, (closingCounts.get(sessionId) ?? 0) + 1)
-      closeGenerations.set(sessionId, (closeGenerations.get(sessionId) ?? 0) + 1)
-      try {
-        await agent.deleteSession({ sessionId })
-        await Promise.all(promptTails.get(sessionId) ?? [])
-      } finally {
-        const inFlight = (closingCounts.get(sessionId) ?? 1) - 1
-        if (inFlight === 0) closingCounts.delete(sessionId)
-        else closingCounts.set(sessionId, inFlight)
-      }
-      return {}
-    })
+    .onRequest(v2.methods.agent.session.close, ctx =>
+      withClosingFence(ctx.params.sessionId, agent => agent.closeSession({ sessionId: ctx.params.sessionId }))
+    )
+    .onRequest(v2.methods.agent.session.delete, ctx =>
+      withClosingFence(ctx.params.sessionId, agent => agent.deleteSession({ sessionId: ctx.params.sessionId }))
+    )
     .onRequest(v2.methods.agent.session.setConfigOption, async ctx =>
       toV2SetSessionConfigOptionResponse(
-        await getInitializedAgent().setSessionConfigOption(v1SetSessionConfigOptionRequest(ctx.params))
+        await lifecycle.getInitializedAgent().setSessionConfigOption(v1SetSessionConfigOptionRequest(ctx.params))
       )
     )
     .onRequest(v2.methods.agent.session.prompt, async ctx => {
-      const agent = getInitializedAgent()
+      const agent = lifecycle.getInitializedAgent()
       const sessionId = ctx.params.sessionId
       // Validate before anything is emitted: a message whose insertion a
       // closing/delete in flight would prevent answers request-cancelled, and
@@ -373,7 +333,7 @@ export function createPiAcpV2AgentApp(opts?: {
     .onNotification(v2.methods.agent.session.cancel, ctx => {
       const sessionId = ctx.params.sessionId
       cancelGenerations.set(sessionId, (cancelGenerations.get(sessionId) ?? 0) + 1)
-      return getInitializedAgent().cancel(ctx.params)
+      return lifecycle.getInitializedAgent().cancel(ctx.params)
     })
     .onNotification(v2.methods.agent.mcp.message, mcpCaller.handleNotification)
 }

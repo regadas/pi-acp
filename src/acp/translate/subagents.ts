@@ -1,5 +1,5 @@
 import type { SessionUpdate, StateUpdate, SubagentUpdate } from '@agentclientprotocol/sdk/unstable'
-import { isValidAbsolutePath } from '../paths.js'
+import { isWireAbsolutePath } from '../paths.js'
 
 /**
  * pi-subagents async-status widget snapshots (see the extension's
@@ -115,7 +115,7 @@ function parseSnapshotNode(source: unknown, depth: number): SubagentSnapshotNode
     label: typeof record.label === 'string' && record.label ? record.label : id,
     state
   }
-  if (isValidAbsolutePath(record.cwd)) node.cwd = record.cwd
+  if (isWireAbsolutePath(record.cwd)) node.cwd = record.cwd
   if (typeof record.agent === 'string' && record.agent) node.agent = record.agent
   if (typeof record.model === 'string' && record.model) node.model = record.model
   if (typeof record.thinking === 'string' && record.thinking) node.thinking = record.thinking
