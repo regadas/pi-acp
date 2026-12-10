@@ -1,12 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
+import type { SessionManager } from '../../src/acp/session-manager.js'
 import { PiAcpSession } from '../../src/acp/session.js'
 import { runBuiltinCommand } from '../../src/acp/builtin-commands.js'
-import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+import {
+  FakeAgentSideConnection,
+  FakePiRpcProcess,
+  FakeSessionManager,
+  asAgentConn,
+  createTempDir,
+  tick
+} from '../helpers/fakes.js'
 
 // Adapter-handled slash commands share the session FIFO with ordinary prompts:
 // they wait for an active turn, hold later prompts back while they run, and a
@@ -16,23 +23,6 @@ import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpe
 // agent run and leaves compaction/export running to completion. Cancellation
 // therefore fails closed by quarantining the channel, and these tests model pi
 // that way -- `proc.abort()` never settles a pending request here either.
-
-class FakeSessions {
-  readonly evicted: string[] = []
-
-  constructor(private readonly session: PiAcpSession) {}
-  maybeGet(_id: string) {
-    return this.session
-  }
-  get(_id: string) {
-    return this.session
-  }
-  evictIfCurrent(sessionId: string, expected: PiAcpSession) {
-    if (expected !== this.session) return false
-    this.evicted.push(sessionId)
-    return true
-  }
-}
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -66,8 +56,8 @@ function makeAgent(proc: FakePiRpcProcess, conn: FakeAgentSideConnection = new F
     conn: asAgentConn(conn)
   })
   const agent = new PiAcpAgent(asAgentConn(conn))
-  const sessions = new FakeSessions(session)
-  ;(agent as any).sessions = sessions as any
+  const sessions = new FakeSessionManager(session)
+  ;(agent as unknown as { sessions: SessionManager }).sessions = sessions.asSessionManager()
   return { agent, conn, session, sessions }
 }
 
@@ -90,8 +80,6 @@ function agentMessageTexts(conn: FakeAgentSideConnection): string[] {
     return content?.type === 'text' && typeof content.text === 'string' ? [content.text] : []
   })
 }
-
-const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 
 test('PiAcpAgent: an adapter command queues behind the active prompt instead of racing it', async () => {
   const proc = new FakePiRpcProcess() as any
@@ -473,8 +461,8 @@ test('PiAcpAgent: cancelling an in-flight /name publishes no induced failure', a
   assert.deepEqual(queueStates(conn).at(-1), { queueDepth: 0, running: false })
 })
 
-test('PiAcpAgent: cancelling an in-flight /export publishes neither a failure nor a link', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'pi-acp-export-cancel-'))
+test('PiAcpAgent: cancelling an in-flight /export publishes neither a failure nor a link', async t => {
+  const root = createTempDir(t, 'pi-acp-export-cancel-')
   const sessionFile = join(root, 'session.jsonl')
   writeFileSync(sessionFile, '{"type":"session"}\n', 'utf-8')
 

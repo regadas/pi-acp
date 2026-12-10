@@ -1,32 +1,20 @@
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
-import { FakeAgentSideConnection, asAgentConn, fakeSessionConfigSync } from '../helpers/fakes.js'
+import type { SessionManager } from '../../src/acp/session-manager.js'
+import { FakeAgentSideConnection, FakeSessionManager, asAgentConn, fakeSessionConfigSync } from '../helpers/fakes.js'
 
 // Isolated workspace: repository-local .pi settings/commands must not leak in.
 const TEST_CWD = mkdtempSync(join(tmpdir(), 'pi-acp-config-options-'))
+after(() => rmSync(TEST_CWD, { recursive: true, force: true }))
 
-class FakeSessions {
-  constructor(private readonly session: any) {}
-
-  async create() {
-    return this.session
-  }
-
-  maybeGet(sessionId: string) {
-    if (sessionId !== this.session.sessionId) return undefined
-    return this.session
-  }
-
-  get(sessionId: string) {
-    if (sessionId !== this.session.sessionId) {
-      throw new Error(`Unknown sessionId: ${sessionId}`)
-    }
-    return this.session
-  }
+function makeAgent(conn: FakeAgentSideConnection, session: { sessionId: string; [key: string]: unknown }): PiAcpAgent {
+  const agent = new PiAcpAgent(asAgentConn(conn))
+  ;(agent as unknown as { sessions: SessionManager }).sessions = new FakeSessionManager(session).asSessionManager()
+  return agent
 }
 
 test('PiAcpAgent: newSession returns configOptions for model and thinking selectors', async () => {
@@ -54,8 +42,7 @@ test('PiAcpAgent: newSession returns configOptions for model and thinking select
       }
     }
 
-    const agent = new PiAcpAgent(asAgentConn(conn))
-    ;(agent as any).sessions = new FakeSessions(session) as any
+    const agent = makeAgent(conn, session)
     // Local seam: swallow deferred notifications instead of patching timers.
     ;(agent as any).scheduleDeferred = () => {}
 
@@ -134,8 +121,7 @@ test('PiAcpAgent: setSessionConfigOption maps model changes to pi and emits conf
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(session) as any
+  const agent = makeAgent(conn, session)
 
   const result = await agent.setSessionConfigOption({
     sessionId: 's1',
@@ -184,8 +170,7 @@ test('PiAcpAgent: setSessionConfigOption maps thought level changes to pi and em
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(session) as any
+  const agent = makeAgent(conn, session)
 
   const result = await agent.setSessionConfigOption({
     sessionId: 's1',
@@ -229,8 +214,7 @@ test('PiAcpAgent: setSessionConfigOption rejects thinking levels the current mod
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(session) as any
+  const agent = makeAgent(conn, session)
 
   await assert.rejects(
     () => agent.setSessionConfigOption({ sessionId: 's1', configId: 'thought_level', value: 'max' } as any),
@@ -272,8 +256,7 @@ test('PiAcpAgent: setSessionConfigOption accepts max on a Kimi-like max-only mod
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(session) as any
+  const agent = makeAgent(conn, session)
 
   const result = await agent.setSessionConfigOption({ sessionId: 's1', configId: 'thought_level', value: 'max' } as any)
 
@@ -320,8 +303,7 @@ test('PiAcpAgent: model switch refreshes advertised thinking levels for the new 
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(session) as any
+  const agent = makeAgent(conn, session)
 
   const result = await agent.setSessionConfigOption({ sessionId: 's1', configId: 'model', value: 'test/deep' } as any)
   const thought = result.configOptions.find(option => option.id === 'thought_level')
@@ -359,8 +341,7 @@ test('PiAcpAgent: boolean autocompact config option requires capability negotiat
         }
       }
     }
-    const agent = new PiAcpAgent(asAgentConn(conn))
-    ;(agent as any).sessions = new FakeSessions(session) as any
+    const agent = makeAgent(conn, session)
     ;(agent as any).scheduleDeferred = () => {}
     return {
       conn,

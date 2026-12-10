@@ -1,29 +1,17 @@
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { PiAcpAgent } from '../../src/acp/agent.js'
-import type { SessionStore } from '../../src/acp/session-store.js'
 import { SessionManager } from '../../src/acp/session-manager.js'
-import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
+import { FakeAgentSideConnection, FakeSessionStore, asAgentConn, tick } from '../helpers/fakes.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 
 // Isolated workspace: repository-local .pi settings/commands must not leak in.
 const TEST_CWD = mkdtempSync(join(tmpdir(), 'pi-acp-load-failure-cwd-'))
-
-class FakeStore {
-  readonly deletes: string[] = []
-
-  get(_sessionId: string) {
-    return { sessionId: 's1', cwd: TEST_CWD, sessionFile: '/tmp/s.jsonl', updatedAt: new Date().toISOString() }
-  }
-  upsert() {}
-  delete(sessionId: string) {
-    this.deletes.push(sessionId)
-  }
-}
+after(() => rmSync(TEST_CWD, { recursive: true, force: true }))
 
 type MockProcOptions = {
   getEntries?: (beforeResponseResolve?: () => void) => Promise<unknown>
@@ -92,9 +80,14 @@ function withMockSpawn<T>(procs: MockProc[], run: () => Promise<T>): Promise<T> 
 }
 
 function makeAgent(conn = new FakeAgentSideConnection()) {
-  const store = new FakeStore()
-  const agent = new PiAcpAgent(asAgentConn(conn), store as unknown as SessionStore)
-  const manager = (agent as any).sessions as SessionManager
+  const store = new FakeSessionStore({
+    sessionId: 's1',
+    cwd: TEST_CWD,
+    sessionFile: '/tmp/s.jsonl',
+    updatedAt: new Date().toISOString()
+  })
+  const agent = new PiAcpAgent(asAgentConn(conn), store.asSessionStore())
+  const manager = (agent as unknown as { sessions: SessionManager }).sessions
   return { agent, conn, store, manager }
 }
 
@@ -187,7 +180,7 @@ test('loadSession: a losing load never disposes the replacement load that supers
   await withMockSpawn([procA, procB], async () => {
     const firstLoad = agent.loadSession(loadParams)
     // Let the first load restore its session and block inside get_entries.
-    await new Promise(resolve => setTimeout(resolve, 0))
+    await tick()
 
     const secondLoad = agent.loadSession(loadParams)
     await secondLoad

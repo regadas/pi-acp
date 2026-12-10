@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { toAvailableCommandsFromPiGetCommands } from '../../src/acp/pi-commands.js'
+import { toAvailableCommandsFromPiGetCommands } from '../../src/acp/builtin-commands.js'
 
 test('toAvailableCommandsFromPiGetCommands preserves pi-authoritative commands including extensions and skills', () => {
   const commands = toAvailableCommandsFromPiGetCommands({

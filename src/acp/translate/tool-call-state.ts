@@ -1,7 +1,5 @@
 import type { SessionUpdate, ToolCallContent, ToolCallLocation, ToolKind } from '@agentclientprotocol/sdk/unstable'
 
-const MAX_FIELD_COMPARE_CHARS = 16_384
-
 type ToolCallStatus = 'pending' | 'in_progress' | 'completed' | 'failed'
 
 export type InitialToolCallParams = {
@@ -35,64 +33,9 @@ type EmittedToolCallState = {
   hasLocations: boolean
   locationsKey?: string
   rawInputRef?: unknown
-  rawInputKey?: string | null
   rawOutputRef?: unknown
-  rawOutputKey?: string | null
   hadDiffPreview: boolean
   lastDiffContent?: ToolCallContent[]
-}
-
-function exceedsFieldBudget(value: unknown, budget: { remaining: number }, seen: Set<object>): boolean {
-  if (budget.remaining < 0) return true
-  if (value === null) return (budget.remaining -= 4) < 0
-  if (value === undefined) return false
-  if (typeof value === 'string') return (budget.remaining -= value.length + 2) < 0
-  if (typeof value === 'boolean') return (budget.remaining -= value ? 4 : 5) < 0
-  if (typeof value === 'number') return (budget.remaining -= String(value).length) < 0
-  if (typeof value !== 'object') return false
-  if (seen.has(value)) return true
-  seen.add(value)
-  try {
-    budget.remaining -= 2
-    if (Array.isArray(value)) {
-      if (value.length > 1) budget.remaining -= value.length - 1
-      for (const item of value) {
-        if (exceedsFieldBudget(item, budget, seen)) return true
-      }
-      return budget.remaining < 0
-    }
-    for (const [k, v] of Object.entries(value)) {
-      budget.remaining -= k.length + 3
-      if (exceedsFieldBudget(v, budget, seen)) return true
-    }
-    return budget.remaining < 0
-  } finally {
-    seen.delete(value)
-  }
-}
-
-export function boundedFieldKey(value: unknown): string | null {
-  if (value === null || value === undefined) return String(value)
-  if (typeof value === 'string') return value.length <= MAX_FIELD_COMPARE_CHARS ? JSON.stringify(value) : null
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
-  if (exceedsFieldBudget(value, { remaining: MAX_FIELD_COMPARE_CHARS }, new Set())) return null
-  try {
-    const serialized = JSON.stringify(value)
-    return serialized && serialized.length <= MAX_FIELD_COMPARE_CHARS ? serialized : null
-  } catch {
-    return null
-  }
-}
-
-export function sameBoundedField(
-  next: unknown,
-  nextKey: string | null,
-  prev: unknown,
-  prevKey: string | null | undefined
-): boolean {
-  if (Object.is(next, prev)) return true
-  if (nextKey !== null && prevKey !== null && prevKey !== undefined) return nextKey === prevKey
-  return false
 }
 
 export function resultHasDetailsDiff(result: unknown): boolean {
@@ -106,7 +49,6 @@ export class ToolCallStateTracker {
   begin(params: InitialToolCallParams): Extract<SessionUpdate, { sessionUpdate: 'tool_call' }> {
     const locations = params.locations?.length ? params.locations : undefined
     const name = params.name || undefined
-    const rawInputKey = params.rawInput !== undefined ? boundedFieldKey(params.rawInput) : undefined
     this.states.set(params.toolCallId, {
       status: params.status,
       kind: params.kind,
@@ -114,7 +56,6 @@ export class ToolCallStateTracker {
       hasLocations: Boolean(locations),
       locationsKey: locations ? JSON.stringify(locations) : undefined,
       rawInputRef: params.rawInput,
-      rawInputKey,
       hadDiffPreview: false
     })
     return {
@@ -181,24 +122,16 @@ export class ToolCallStateTracker {
       changed = true
     }
 
-    if (patch.rawInput !== undefined) {
-      const nextKey = boundedFieldKey(patch.rawInput)
-      if (!sameBoundedField(patch.rawInput, nextKey, state.rawInputRef, state.rawInputKey)) {
-        update.rawInput = patch.rawInput
-        state.rawInputRef = patch.rawInput
-        state.rawInputKey = nextKey
-        changed = true
-      }
+    if (patch.rawInput !== undefined && !Object.is(patch.rawInput, state.rawInputRef)) {
+      update.rawInput = patch.rawInput
+      state.rawInputRef = patch.rawInput
+      changed = true
     }
 
-    if (patch.rawOutput !== undefined) {
-      const nextKey = boundedFieldKey(patch.rawOutput)
-      if (!sameBoundedField(patch.rawOutput, nextKey, state.rawOutputRef, state.rawOutputKey)) {
-        update.rawOutput = patch.rawOutput
-        state.rawOutputRef = patch.rawOutput
-        state.rawOutputKey = nextKey
-        changed = true
-      }
+    if (patch.rawOutput !== undefined && !Object.is(patch.rawOutput, state.rawOutputRef)) {
+      update.rawOutput = patch.rawOutput
+      state.rawOutputRef = patch.rawOutput
+      changed = true
     }
 
     if (patch.content !== undefined) {

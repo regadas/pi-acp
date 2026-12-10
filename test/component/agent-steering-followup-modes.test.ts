@@ -1,18 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PiAcpAgent } from '../../src/acp/agent.js'
+import type { SessionManager } from '../../src/acp/session-manager.js'
 import { PiAcpSession } from '../../src/acp/session.js'
-import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn, lastAgentMessageText } from '../helpers/fakes.js'
-
-class FakeSessions {
-  constructor(private readonly session: any) {}
-  maybeGet(_id: string) {
-    return this.session
-  }
-  get(_id: string) {
-    return this.session
-  }
-}
+import {
+  FakeAgentSideConnection,
+  FakePiRpcProcess,
+  FakeSessionManager,
+  asAgentConn,
+  lastAgentMessageText
+} from '../helpers/fakes.js'
 
 function makeSession(conn: FakeAgentSideConnection, proc: FakePiRpcProcess): PiAcpSession {
   return new PiAcpSession({
@@ -23,13 +20,20 @@ function makeSession(conn: FakeAgentSideConnection, proc: FakePiRpcProcess): PiA
   })
 }
 
+function makeAgent(conn: FakeAgentSideConnection, proc: FakePiRpcProcess): PiAcpAgent {
+  const agent = new PiAcpAgent(asAgentConn(conn))
+  ;(agent as unknown as { sessions: SessionManager }).sessions = new FakeSessionManager(
+    makeSession(conn, proc)
+  ).asSessionManager()
+  return agent
+}
+
 test('PiAcpAgent: /steering reports current steeringMode', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess() as any
   proc.getState = async () => ({ steeringMode: 'all' })
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const agent = makeAgent(conn, proc)
 
   const res = await agent.prompt({
     sessionId: 's1',
@@ -49,8 +53,7 @@ test('PiAcpAgent: /steering sets steering mode', async () => {
     setTo = m
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const agent = makeAgent(conn, proc)
 
   const res = await agent.prompt({
     sessionId: 's1',
@@ -71,8 +74,7 @@ test('PiAcpAgent: /steering rejects invalid value', async () => {
     called = true
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const agent = makeAgent(conn, proc)
 
   const res = await agent.prompt({
     sessionId: 's1',
@@ -89,8 +91,7 @@ test('PiAcpAgent: /follow-up reports current followUpMode', async () => {
   const proc = new FakePiRpcProcess() as any
   proc.getState = async () => ({ followUpMode: 'one-at-a-time' })
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const agent = makeAgent(conn, proc)
 
   const res = await agent.prompt({
     sessionId: 's1',
@@ -110,8 +111,7 @@ test('PiAcpAgent: /follow-up sets follow-up mode', async () => {
     setTo = m
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const agent = makeAgent(conn, proc)
 
   const res = await agent.prompt({
     sessionId: 's1',
@@ -132,8 +132,7 @@ test('PiAcpAgent: /follow-up rejects invalid value', async () => {
     called = true
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const agent = makeAgent(conn, proc)
 
   const res = await agent.prompt({
     sessionId: 's1',

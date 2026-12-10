@@ -1,21 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PiAcpAgent } from '../../src/acp/agent.js'
-import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
-
-class FakeSessions {
-  closeCalls: string[] = []
-
-  constructor(private readonly session: any) {}
-
-  async create(_params: any) {
-    return this.session
-  }
-
-  close(sessionId: string) {
-    this.closeCalls.push(sessionId)
-  }
-}
+import type { SessionManager } from '../../src/acp/session-manager.js'
+import { FakeAgentSideConnection, FakeSessionManager, asAgentConn } from '../helpers/fakes.js'
 
 test('PiAcpAgent: newSession throws AUTH_REQUIRED when pi reports no usable models payload', async () => {
   // Empty and malformed payloads are equally unauthenticated: only the
@@ -38,9 +25,9 @@ test('PiAcpAgent: newSession throws AUTH_REQUIRED when pi reports no usable mode
       }
     }
 
-    const sessions = new FakeSessions(session)
+    const sessions = new FakeSessionManager(session)
     const agent = new PiAcpAgent(asAgentConn(conn))
-    ;(agent as any).sessions = sessions as any
+    ;(agent as unknown as { sessions: SessionManager }).sessions = sessions.asSessionManager()
 
     let threw = false
     try {

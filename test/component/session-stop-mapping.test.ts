@@ -468,6 +468,19 @@ for (const ending of ['success', 'error', 'cancel', 'exit'] as const) {
       signal: null
     })
     assert.equal(terminal[1]._meta.terminal_output, undefined, 'do not replay or erase accumulated bash output')
+    const tools = (
+      session as unknown as {
+        tools: Record<string, { size: number }> & {
+          bash: {
+            bashToolCallIds: Set<string>
+            bashOutputSnapshots: Map<string, unknown>
+            v2TerminalCommands: Map<string, unknown>
+            genericBashEmittedMeasure: Map<string, unknown>
+            genericBashSnapshots: Map<string, unknown>
+          }
+        }
+      }
+    ).tools
     for (const name of [
       'currentToolCalls',
       'streamedToolCalls',
@@ -475,18 +488,8 @@ for (const ending of ['success', 'error', 'cancel', 'exit'] as const) {
       'fileMutationToolCallIds',
       'subagentToolCallIds'
     ])
-      assert.equal((session as unknown as Record<string, { size: number }>)[name]!.size, 0, name)
-    const bash = (
-      session as unknown as {
-        bash: {
-          bashToolCallIds: Set<string>
-          bashOutputSnapshots: Map<string, unknown>
-          v2TerminalCommands: Map<string, unknown>
-          genericBashEmittedMeasure: Map<string, unknown>
-          genericBashSnapshots: Map<string, unknown>
-        }
-      }
-    ).bash
+      assert.equal(tools[name]!.size, 0, name)
+    const bash = tools.bash
     assert.equal(bash.bashToolCallIds.size, 0, 'bashToolCallIds')
     assert.equal(bash.bashOutputSnapshots.size, 0, 'bashOutputSnapshots')
     assert.equal(bash.v2TerminalCommands.size, 0, 'v2TerminalCommands')

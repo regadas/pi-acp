@@ -81,15 +81,23 @@ test('redactSensitiveTokens: blocks unicode quote/escape injection while still d
     ['Invalid token: api_key = supersecret123', 'supersecret123'],
     ['Auth secret: password: supersecret123', 'supersecret123'],
     ['Invalid token: "api_key": "supersecret123"', 'supersecret123'],
+    ['Invalid token: "api_key": example-value', 'example-value'],
     ['password=hunter2="x"', 'hunter2'],
     ['password=greenSecret42=', 'greenSecret42'],
     ['password: greenSecret42=', 'greenSecret42'],
+    ['password: greenSecret42=, retrying', 'greenSecret42'],
     ['password=hunter2secret=x', 'hunter2secret'],
     ['"password": "secret": connection refused', 'secret']
   ] as const) {
     const out = redactSensitiveTokens(input)
     assert.equal(out.includes(leaked), false, `${input} leaked ${leaked}: ${out}`)
   }
+
+  assert.equal(redactSensitiveTokens('password: greenSecret42=, retrying'), 'password: [redacted], retrying')
+  assert.equal(
+    redactSensitiveTokens('Invalid token: "api_key": example-value'),
+    'Invalid token: "api_key": "[redacted]"'
+  )
 
   assert.equal(
     redactSensitiveTokens('{\\"api_key\\":\\"inner\\\\\\"secret\\"} trailing'),

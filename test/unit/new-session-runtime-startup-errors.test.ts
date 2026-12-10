@@ -1,39 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { RequestError } from '@agentclientprotocol/sdk/unstable'
 import { PiAcpAgent } from '../../src/acp/agent.js'
+import type { SessionManager } from '../../src/acp/session-manager.js'
 import { SessionStore } from '../../src/acp/session-store.js'
-import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
+import { FakeAgentSideConnection, FakeSessionManager, asAgentConn, createTempDir, tick } from '../helpers/fakes.js'
 
-class FakeSessions {
-  closeCalls: string[] = []
-  retirementWaits: Array<{ keys: string[]; timeoutMs: number }> = []
-
-  constructor(
-    private readonly session: any,
-    private readonly retirementGate: Promise<void> = Promise.resolve()
-  ) {}
-
-  async create() {
-    return this.session
-  }
-
-  close(sessionId: string) {
-    this.closeCalls.push(sessionId)
-  }
-
-  async waitForRetiredProcesses(keys: string[], timeoutMs: number) {
-    this.retirementWaits.push({ keys, timeoutMs })
-    await this.retirementGate
-  }
-}
-
-test('PiAcpAgent: newSession returns AUTH_REQUIRED when pi reports an auth error after spawn', async () => {
+test('PiAcpAgent: newSession returns AUTH_REQUIRED when pi reports an auth error after spawn', async t => {
   const conn = new FakeAgentSideConnection()
-  const root = mkdtempSync(join(tmpdir(), 'pi-acp-runtime-auth-'))
+  const root = createTempDir(t, 'pi-acp-runtime-auth-')
   const sessionFile = join(root, 'sessions', 'failed.jsonl')
   const sessionMapPath = join(root, 'session-map.json')
 
@@ -63,11 +40,11 @@ test('PiAcpAgent: newSession returns AUTH_REQUIRED when pi reports an auth error
     }
   }
 
-  const sessions = new FakeSessions(session)
+  const sessions = new FakeSessionManager(session)
   const store = new SessionStore(sessionMapPath)
   store.upsert({ sessionId: 's-auth', cwd: process.cwd(), sessionFile })
   const agent = new PiAcpAgent(asAgentConn(conn), store)
-  ;(agent as any).sessions = sessions as any
+  ;(agent as unknown as { sessions: SessionManager }).sessions = sessions.asSessionManager()
 
   await assert.rejects(
     () => agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any),
@@ -131,9 +108,9 @@ test('PiAcpAgent: newSession maps post-spawn state probe failures behind models 
       cwd: process.cwd(),
       proc: { getAvailableModels: models, getState: state }
     }
-    const sessions = new FakeSessions(session)
+    const sessions = new FakeSessionManager(session)
     const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
-    ;(agent as any).sessions = sessions as any
+    ;(agent as unknown as { sessions: SessionManager }).sessions = sessions.asSessionManager()
 
     await assert.rejects(
       () => agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any),
@@ -149,8 +126,8 @@ test('PiAcpAgent: newSession maps post-spawn state probe failures behind models 
   }
 })
 
-test('PiAcpAgent: newSession waits for writer exit before deleting a failed session', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'pi-acp-runtime-writer-barrier-'))
+test('PiAcpAgent: newSession waits for writer exit before deleting a failed session', async t => {
+  const root = createTempDir(t, 'pi-acp-runtime-writer-barrier-')
   const sessionFile = join(root, 'failed.jsonl')
   writeFileSync(sessionFile, `${JSON.stringify({ type: 'session', id: 's-barrier', cwd: process.cwd() })}\n`)
   let releaseRetirement!: () => void
@@ -165,14 +142,14 @@ test('PiAcpAgent: newSession waits for writer exit before deleting a failed sess
       getState: async () => ({ sessionFile })
     }
   }
-  const sessions = new FakeSessions(session, retirementGate)
+  const sessions = new FakeSessionManager({ session, retirementGate })
   const store = new SessionStore(join(root, 'map.json'))
   store.upsert({ sessionId: 's-barrier', cwd: process.cwd(), sessionFile })
   const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()), store)
-  ;(agent as any).sessions = sessions
+  ;(agent as unknown as { sessions: SessionManager }).sessions = sessions.asSessionManager()
 
   const creating = agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any)
-  await new Promise(resolve => setTimeout(resolve, 0))
+  await tick()
   assert.equal(existsSync(sessionFile), true, 'the file remains while its writer is retiring')
   assert.equal(sessions.retirementWaits.length, 1)
 
@@ -181,8 +158,8 @@ test('PiAcpAgent: newSession waits for writer exit before deleting a failed sess
   assert.equal(existsSync(sessionFile), false)
 })
 
-test('PiAcpAgent: post-create configuration failure rolls back the session', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'pi-acp-runtime-config-rollback-'))
+test('PiAcpAgent: post-create configuration failure rolls back the session', async t => {
+  const root = createTempDir(t, 'pi-acp-runtime-config-rollback-')
   const sessionFile = join(root, 'failed.jsonl')
   writeFileSync(sessionFile, `${JSON.stringify({ type: 'session', id: 's-config', cwd: process.cwd() })}\n`)
   let seeded = false
@@ -205,11 +182,11 @@ test('PiAcpAgent: post-create configuration failure rolls back the session', asy
       })
     }
   }
-  const sessions = new FakeSessions(session)
+  const sessions = new FakeSessionManager(session)
   const store = new SessionStore(join(root, 'map.json'))
   store.upsert({ sessionId: 's-config', cwd: process.cwd(), sessionFile })
   const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()), store)
-  ;(agent as any).sessions = sessions
+  ;(agent as unknown as { sessions: SessionManager }).sessions = sessions.asSessionManager()
 
   await assert.rejects(
     () => agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any),
@@ -237,9 +214,9 @@ test('PiAcpAgent: newSession returns Internal error on non-auth model probe fail
     }
   }
 
-  const sessions = new FakeSessions(session)
+  const sessions = new FakeSessionManager(session)
   const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = sessions as any
+  ;(agent as unknown as { sessions: SessionManager }).sessions = sessions.asSessionManager()
 
   await assert.rejects(
     () => agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any),
@@ -249,9 +226,9 @@ test('PiAcpAgent: newSession returns Internal error on non-auth model probe fail
   assert.deepEqual(sessions.closeCalls, ['s-internal'])
 })
 
-test('PiAcpAgent: failed-session cleanup unlinks only the trusted store path, never a pi-reported one', async () => {
+test('PiAcpAgent: failed-session cleanup unlinks only the trusted store path, never a pi-reported one', async t => {
   const conn = new FakeAgentSideConnection()
-  const root = mkdtempSync(join(tmpdir(), 'pi-acp-runtime-cleanup-'))
+  const root = createTempDir(t, 'pi-acp-runtime-cleanup-')
   const sessionsDir = join(root, 'sessions')
   const trustedSessionFile = join(sessionsDir, 'trusted.jsonl')
   const untrustedSessionFile = join(sessionsDir, 'untrusted.jsonl')
@@ -275,11 +252,11 @@ test('PiAcpAgent: failed-session cleanup unlinks only the trusted store path, ne
     }
   }
 
-  const sessions = new FakeSessions(session)
+  const sessions = new FakeSessionManager(session)
   const store = new SessionStore(sessionMapPath)
   store.upsert({ sessionId: 's-cleanup', cwd: process.cwd(), sessionFile: trustedSessionFile })
   const agent = new PiAcpAgent(asAgentConn(conn), store)
-  ;(agent as any).sessions = sessions as any
+  ;(agent as unknown as { sessions: SessionManager }).sessions = sessions.asSessionManager()
 
   await assert.rejects(
     () => agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any),

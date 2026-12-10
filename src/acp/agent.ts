@@ -34,7 +34,12 @@ import {
 import type { AcpClient, AcpSessionNotification, AcpSessionUpdate } from './client.js'
 import { getAuthMethods } from './auth.js'
 import type { PiAcpSession } from './session.js'
-import { builtinAvailableCommands, runBuiltinCommand } from './builtin-commands.js'
+import {
+  builtinAvailableCommands,
+  parseCommandArgs,
+  runBuiltinCommand,
+  toAvailableCommandsFromPiGetCommands
+} from './builtin-commands.js'
 import { replaySessionHistory } from './history-replay.js'
 import { SessionManager } from './session-manager.js'
 import {
@@ -63,8 +68,6 @@ import {
 import { isPlainObject, piRecord } from '../pi-rpc/protocol.js'
 import { isThinkingLevel, type ThinkingLevel } from './thinking-levels.js'
 import { promptToPiMessage } from './translate/prompt.js'
-import { parseCommandArgs } from './slash-commands.js'
-import { toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { assertValidSessionCwd, sessionCwdsEquivalent, sessionPathsEquivalent } from './session-cwd.js'
 import { toRequestError } from './session-errors.js'
@@ -118,7 +121,7 @@ type SessionRestoreOpts = {
    */
   mcpServers?: readonly ClientMcpServerSpec[]
   /**
-   * Internal: the caller is a session/load whose own activeLoads tracking must
+   * Internal: the caller is a session/load whose own active load tracking must
    * not be awaited inside the changed-root path (a load can never wait for
    * itself).
    */
@@ -148,56 +151,47 @@ function matchesRequestedChildConfig(session: PiAcpSession, opts?: SessionRestor
   )
 }
 
+type SessionChildConfig = {
+  systemPrompt?: ClientSystemPrompt
+  mcpServers?: ClientMcpServerSpec[]
+}
+
+/** Per-session lifecycle, fencing, queue, and child-config bookkeeping. */
+type SessionControl = {
+  restoring?: Promise<PiAcpSession>
+  cancellationEpoch?: number
+  loadGeneration?: number
+  /** Load arrival ordinal, issued synchronously before any await so ordering survives out-of-order validation. */
+  loadArrival?: number
+  /** Arrival ordinal of the most recently admitted *valid* load; invalid or still-pending loads never supersede. */
+  validLoadArrival?: number
+  /** Close admission fence; config mutations capture it at admission so a later close invalidates their work. */
+  closeAdmissionGeneration?: number
+  activeResumes?: Set<Promise<void>>
+  activePrompts?: Set<Promise<void>>
+  activeLoads?: Set<Promise<void>>
+  /** Active fork operations keyed by source sessionId; session/delete drains these before unlinking the source JSONL file. */
+  activeForkSources?: Set<Promise<void>>
+  /** In-flight load-admission validation tail, awaited by committers so a validating load's fences land first. */
+  validation?: Promise<void>
+  closing?: Promise<void>
+  /** Delete transaction in flight (covers close, retirement wait, unlink, and store tombstone). */
+  deleting?: Promise<void>
+  configQueue?: Promise<void>
+  titleQueue?: Promise<void>
+  /** In-memory client systemPrompt and mcpServers for open sessions (never persisted to SessionStore). */
+  childConfig?: SessionChildConfig
+}
+
+type TrackedSetKey = 'activePrompts' | 'activeLoads' | 'activeResumes' | 'activeForkSources'
+type MutationQueueKey = 'configQueue' | 'titleQueue'
+
 export class PiAcpAgent {
   private readonly conn: AcpClient
   private readonly store: SessionStore
   private readonly repository: SessionRepository
   private readonly sessions: SessionManager
-  private readonly restoringSessions = new Map<string, Promise<PiAcpSession>>()
-  private readonly cancellationEpochs = new Map<string, number>()
-  private readonly loadGenerations = new Map<string, number>()
-  /** Load arrival ordinals, issued synchronously before any await so ordering survives out-of-order validation. */
-  private readonly loadArrivals = new Map<string, number>()
-  /** Arrival ordinal of the most recently admitted *valid* load; invalid or still-pending loads never supersede. */
-  private readonly validLoadArrivals = new Map<string, number>()
-  /**
-   * Whole admitted resume operations, registered synchronously at admission;
-   * close/delete drain these before their final sweep so nothing survives the
-   * acknowledged close/delete.
-   */
-  private readonly activeResumes = new Map<string, Set<Promise<void>>>()
-  /**
-   * Close admissions; cleaned up once a close/delete fully settles and no
-   * tracked work remains. Config mutations capture it at admission so a close
-   * admitted after them invalidates their work.
-   */
-  private readonly closeAdmissionGenerations = new Map<string, number>()
-  private readonly activePrompts = new Map<string, Set<Promise<void>>>()
-  private readonly activeLoads = new Map<string, Set<Promise<void>>>()
-  // Active fork operations keyed by source sessionId; session/delete drains
-  // these before unlinking the source JSONL file.
-  private readonly activeForkSources = new Map<string, Set<Promise<void>>>()
-  /**
-   * In-flight load-admission validations, awaited by committers so a
-   * validating load's fences land first. Resolved (never rejected) and
-   * self-cleared so waiters never loop on a settled gate.
-   */
-  private readonly sessionValidations = new Map<string, Promise<void>>()
-  private readonly closingSessions = new Map<string, Promise<void>>()
-  // Delete transactions in flight. A delete owns its session from the close
-  // through the retirement wait, the unlink, and the store tombstone; restoring
-  // anywhere inside that window would spawn a child that recreates the file the
-  // delete is about to remove (pi appends by path), so the deletion would not
-  // stick. `closingSessions` cannot express this: it is cleared as soon as the
-  // close finishes, which is only the first step of a delete.
-  private readonly deletingSessions = new Map<string, Promise<void>>()
-  // Serializes model/thinking-level mutations per session so a concurrent
-  // write cannot slip between another write's support check and its
-  // post-write verification.
-  private readonly configMutationQueues = new Map<string, Promise<void>>()
-  // Serializes explicit title writes per session so concurrent renames and
-  // close/delete drains observe one order.
-  private readonly titleMutationQueues = new Map<string, Promise<void>>()
+  private readonly sessionControls = new Map<string, SessionControl>()
   private readonly listSnapshots = new Map<
     string,
     { cwd: string | null; sessions: SessionInfo[]; firstOffset: number; expiresAt: number }
@@ -230,39 +224,80 @@ export class PiAcpAgent {
   private supportsNotices = false
   private supportsBooleanConfigOptions = false
 
-  // In-memory client systemPrompt and mcpServers for open sessions on this
-  // connection so a quarantined/crashed Pi subprocess lazily restored by
-  // prompt() or setSessionConfigOption() keeps its child config until close.
-  // Neither is persisted to SessionStore on disk.
-  private readonly sessionChildConfig = new Map<
-    string,
-    { systemPrompt?: ClientSystemPrompt; mcpServers?: ClientMcpServerSpec[] }
-  >()
+  private control(sessionId: string): SessionControl {
+    let ctrl = this.sessionControls.get(sessionId)
+    if (!ctrl) {
+      ctrl = {}
+      this.sessionControls.set(sessionId, ctrl)
+    }
+    return ctrl
+  }
 
-  private getSessionChildConfig(sessionId: string) {
-    return this.sessionChildConfig.get(sessionId)
+  private maybeControl(sessionId: string): SessionControl | undefined {
+    return this.sessionControls.get(sessionId)
+  }
+
+  private pruneControl(sessionId: string): void {
+    const ctrl = this.sessionControls.get(sessionId)
+    if (!ctrl) return
+    if (
+      ctrl.restoring === undefined &&
+      !ctrl.cancellationEpoch &&
+      !ctrl.loadGeneration &&
+      !ctrl.loadArrival &&
+      !ctrl.validLoadArrival &&
+      !ctrl.closeAdmissionGeneration &&
+      !ctrl.activeResumes?.size &&
+      !ctrl.activePrompts?.size &&
+      !ctrl.activeLoads?.size &&
+      !ctrl.activeForkSources?.size &&
+      ctrl.validation === undefined &&
+      ctrl.closing === undefined &&
+      ctrl.deleting === undefined &&
+      ctrl.configQueue === undefined &&
+      ctrl.titleQueue === undefined &&
+      ctrl.childConfig === undefined
+    ) {
+      this.sessionControls.delete(sessionId)
+    }
+  }
+
+  private getSessionChildConfig(sessionId: string): SessionChildConfig | undefined {
+    return this.maybeControl(sessionId)?.childConfig
   }
 
   private recordSessionChildConfig(
     sessionId: string,
     config: { systemPrompt?: ClientSystemPrompt; mcpServers?: readonly ClientMcpServerSpec[] }
   ): void {
-    const current = this.sessionChildConfig.get(sessionId)
+    const current = this.maybeControl(sessionId)?.childConfig
     const systemPrompt = 'systemPrompt' in config ? config.systemPrompt : current?.systemPrompt
     const mcpServers =
       'mcpServers' in config ? (config.mcpServers?.length ? [...config.mcpServers] : undefined) : current?.mcpServers
     if (systemPrompt || mcpServers) {
-      this.sessionChildConfig.set(sessionId, {
+      this.control(sessionId).childConfig = {
         ...(systemPrompt ? { systemPrompt } : {}),
         ...(mcpServers ? { mcpServers } : {})
-      })
+      }
     } else {
-      this.sessionChildConfig.delete(sessionId)
+      this.clearSessionChildConfig(sessionId)
     }
   }
 
   private clearSessionChildConfig(sessionId: string): void {
-    this.sessionChildConfig.delete(sessionId)
+    const ctrl = this.maybeControl(sessionId)
+    if (!ctrl || ctrl.childConfig === undefined) return
+    ctrl.childConfig = undefined
+    this.pruneControl(sessionId)
+  }
+
+  private clearAllSessionChildConfigs(): void {
+    for (const [sessionId, ctrl] of this.sessionControls) {
+      if (ctrl.childConfig !== undefined) {
+        ctrl.childConfig = undefined
+        this.pruneControl(sessionId)
+      }
+    }
   }
 
   private peekSession(sessionId: string): PiAcpSession | undefined {
@@ -296,7 +331,7 @@ export class PiAcpAgent {
     // registering it; disposeAll then closes everything already registered.
     this.disposed = true
     this.listSnapshots.clear()
-    this.sessionChildConfig.clear()
+    this.clearAllSessionChildConfigs()
     this.sessions.disposeAll()
   }
 
@@ -308,7 +343,7 @@ export class PiAcpAgent {
   async disposeAndWait(timeoutMs: number): Promise<void> {
     this.disposed = true
     this.listSnapshots.clear()
-    this.sessionChildConfig.clear()
+    this.clearAllSessionChildConfigs()
     await this.sessions.disposeAllAndWait(timeoutMs)
   }
 
@@ -368,11 +403,15 @@ export class PiAcpAgent {
         }
       })
       .finally(() => {
-        if (this.deletingSessions.get(sessionId) === cleanup) this.deletingSessions.delete(sessionId)
+        const ctrl = this.maybeControl(sessionId)
+        if (ctrl?.deleting === cleanup) {
+          ctrl.deleting = undefined
+          this.pruneControl(sessionId)
+        }
         this.cleanupCancellationEpoch(sessionId)
         if (!deferredRelease && cleanupRemovedFile) onCleanupFinished?.()
       })
-    this.deletingSessions.set(sessionId, cleanup)
+    this.control(sessionId).deleting = cleanup
     this.trackPendingOp(cleanup)
     await cleanup.catch(() => {})
   }
@@ -417,18 +456,16 @@ export class PiAcpAgent {
   }
 
   private bumpCancellationEpoch(sessionId: string): void {
-    this.cancellationEpochs.set(sessionId, (this.cancellationEpochs.get(sessionId) ?? 0) + 1)
+    const ctrl = this.control(sessionId)
+    ctrl.cancellationEpoch = (ctrl.cancellationEpoch ?? 0) + 1
   }
 
   private cleanupCancellationEpoch(sessionId: string): void {
-    if (
-      !this.activePrompts.has(sessionId) &&
-      !this.activeLoads.has(sessionId) &&
-      !this.restoringSessions.has(sessionId) &&
-      !this.closingSessions.has(sessionId) &&
-      !this.deletingSessions.has(sessionId)
-    ) {
-      this.cancellationEpochs.delete(sessionId)
+    const ctrl = this.maybeControl(sessionId)
+    if (!ctrl) return
+    if (!ctrl.activePrompts?.size && !ctrl.activeLoads?.size && !ctrl.restoring && !ctrl.closing && !ctrl.deleting) {
+      ctrl.cancellationEpoch = undefined
+      this.pruneControl(sessionId)
     }
   }
 
@@ -444,51 +481,56 @@ export class PiAcpAgent {
    * once that span settles (its fences have then landed).
    */
   private cleanupSessionAdmissionState(sessionId: string): void {
+    const ctrl = this.maybeControl(sessionId)
+    if (!ctrl) return
     if (
       this.sessions.maybeGet(sessionId) ||
-      this.activePrompts.has(sessionId) ||
-      this.activeLoads.has(sessionId) ||
-      this.activeResumes.has(sessionId) ||
-      this.activeForkSources.has(sessionId) ||
-      this.restoringSessions.has(sessionId) ||
-      this.closingSessions.has(sessionId) ||
-      this.deletingSessions.has(sessionId) ||
-      this.configMutationQueues.has(sessionId) ||
-      this.titleMutationQueues.has(sessionId)
+      ctrl.activePrompts?.size ||
+      ctrl.activeLoads?.size ||
+      ctrl.activeResumes?.size ||
+      ctrl.activeForkSources?.size ||
+      ctrl.restoring ||
+      ctrl.closing ||
+      ctrl.deleting ||
+      ctrl.configQueue ||
+      ctrl.titleQueue
     ) {
       return
     }
-    const validation = this.sessionValidations.get(sessionId)
-    if (validation) {
-      void validation.then(() => this.cleanupSessionAdmissionState(sessionId))
+    if (ctrl.validation) {
+      void ctrl.validation.then(() => this.cleanupSessionAdmissionState(sessionId))
       return
     }
-    this.loadGenerations.delete(sessionId)
-    this.loadArrivals.delete(sessionId)
-    this.validLoadArrivals.delete(sessionId)
-    this.closeAdmissionGenerations.delete(sessionId)
+    ctrl.loadGeneration = undefined
+    ctrl.loadArrival = undefined
+    ctrl.validLoadArrival = undefined
+    ctrl.closeAdmissionGeneration = undefined
+    this.pruneControl(sessionId)
   }
 
   private isPromptCancelled(sessionId: string, cancellationEpoch: number, signal?: AbortSignal): boolean {
+    const ctrl = this.maybeControl(sessionId)
     return (
       signal?.aborted === true ||
       this.disposed ||
-      this.closingSessions.has(sessionId) ||
-      this.activeLoads.has(sessionId) ||
-      (this.cancellationEpochs.get(sessionId) ?? 0) !== cancellationEpoch
+      Boolean(ctrl?.closing) ||
+      Boolean(ctrl?.activeLoads?.size) ||
+      (ctrl?.cancellationEpoch ?? 0) !== cancellationEpoch
     )
   }
 
   private bumpLoadGeneration(sessionId: string): number {
-    const generation = (this.loadGenerations.get(sessionId) ?? 0) + 1
-    this.loadGenerations.set(sessionId, generation)
+    const ctrl = this.control(sessionId)
+    const generation = (ctrl.loadGeneration ?? 0) + 1
+    ctrl.loadGeneration = generation
     return generation
   }
 
-  /** Issues the session's next load-arrival ordinal synchronously (see loadArrivals). */
+  /** Issues the session's next load-arrival ordinal synchronously (see SessionControl.loadArrival). */
   private nextLoadArrival(sessionId: string): number {
-    const arrival = (this.loadArrivals.get(sessionId) ?? 0) + 1
-    this.loadArrivals.set(sessionId, arrival)
+    const ctrl = this.control(sessionId)
+    const arrival = (ctrl.loadArrival ?? 0) + 1
+    ctrl.loadArrival = arrival
     return arrival
   }
 
@@ -497,23 +539,25 @@ export class PiAcpAgent {
    * only event that makes a root-changing request's committed roots stale.
    */
   private supersededByValidLoad(sessionId: string, baseline: number): boolean {
-    return (this.validLoadArrivals.get(sessionId) ?? 0) > baseline
+    return (this.maybeControl(sessionId)?.validLoadArrival ?? 0) > baseline
   }
 
   private bumpCloseAdmission(sessionId: string): void {
-    this.closeAdmissionGenerations.set(sessionId, (this.closeAdmissionGenerations.get(sessionId) ?? 0) + 1)
+    const ctrl = this.control(sessionId)
+    ctrl.closeAdmissionGeneration = (ctrl.closeAdmissionGeneration ?? 0) + 1
   }
 
   /** Close fence for config mutations; `undefined` (every other restore caller) skips it. */
   private assertCloseAdmissionCurrent(sessionId: string, closeAdmission: number | undefined): void {
     if (closeAdmission === undefined) return
-    if ((this.closeAdmissionGenerations.get(sessionId) ?? 0) !== closeAdmission) {
+    if ((this.maybeControl(sessionId)?.closeAdmissionGeneration ?? 0) !== closeAdmission) {
       throw RequestError.requestCancelled({}, `session closed while configuring: ${sessionId}`)
     }
   }
 
   private assertLoadActive(sessionId: string, generation: number): void {
-    if (this.closingSessions.has(sessionId) || this.loadGenerations.get(sessionId) !== generation) {
+    const ctrl = this.maybeControl(sessionId)
+    if (ctrl?.closing || ctrl?.loadGeneration !== generation) {
       throw RequestError.requestCancelled({}, `session closed while loading: ${sessionId}`)
     }
   }
@@ -526,18 +570,18 @@ export class PiAcpAgent {
    * tracked remains (prompts and loads only).
    */
   private track<T>(
-    map: Map<string, Set<Promise<void>>>,
+    key: TrackedSetKey,
     sessionId: string,
     operation: () => Promise<T>,
     opts: { cleanupEpoch: boolean; chainedRemoval: boolean }
   ): Promise<T> {
     // Defer operation startup by one microtask so registration is complete
     // before restore or adapter-side command execution reaches an async boundary.
-    return this.trackPromise(map, sessionId, Promise.resolve().then(operation), opts)
+    return this.trackPromise(key, sessionId, Promise.resolve().then(operation), opts)
   }
 
   private trackPromise<T>(
-    map: Map<string, Set<Promise<void>>>,
+    key: TrackedSetKey,
     sessionId: string,
     result: Promise<T>,
     opts: { cleanupEpoch: boolean; chainedRemoval: boolean }
@@ -547,17 +591,22 @@ export class PiAcpAgent {
       () => undefined
     )
 
-    let active = map.get(sessionId)
+    const ctrl = this.control(sessionId)
+    let active = ctrl[key]
     if (!active) {
       active = new Set()
-      map.set(sessionId, active)
+      ctrl[key] = active
     }
     active.add(tracked)
 
     const release = () => {
       active.delete(tracked)
-      if (active.size === 0 && map.get(sessionId) === active) map.delete(sessionId)
+      const current = this.maybeControl(sessionId)
+      if (active.size === 0 && current?.[key] === active) {
+        current[key] = undefined
+      }
       if (opts.cleanupEpoch) this.cleanupCancellationEpoch(sessionId)
+      this.pruneControl(sessionId)
     }
     if (opts.chainedRemoval) return result.finally(release)
     void tracked.then(release)
@@ -565,22 +614,22 @@ export class PiAcpAgent {
   }
 
   private trackPrompt(sessionId: string, operation: () => Promise<PromptResponse>): Promise<PromptResponse> {
-    return this.track(this.activePrompts, sessionId, operation, { cleanupEpoch: true, chainedRemoval: false })
+    return this.track('activePrompts', sessionId, operation, { cleanupEpoch: true, chainedRemoval: false })
   }
 
   private trackLoadPromise<T>(sessionId: string, result: Promise<T>): Promise<T> {
-    return this.trackPromise(this.activeLoads, sessionId, result, { cleanupEpoch: true, chainedRemoval: true })
+    return this.trackPromise('activeLoads', sessionId, result, { cleanupEpoch: true, chainedRemoval: true })
   }
 
   /** Tracks a whole resume operation from synchronous admission so close/delete drain it before their final sweep. */
   private trackResume<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
-    return this.track(this.activeResumes, sessionId, operation, { cleanupEpoch: false, chainedRemoval: true })
+    return this.track('activeResumes', sessionId, operation, { cleanupEpoch: false, chainedRemoval: true })
   }
 
-  /** Wait for every tracked request of one map to settle (new arrivals included). */
-  private async waitForActive(map: Map<string, Set<Promise<void>>>, sessionId: string): Promise<void> {
+  /** Wait for every tracked request of one set to settle (new arrivals included). */
+  private async waitForActive(key: TrackedSetKey, sessionId: string): Promise<void> {
     while (true) {
-      const active = map.get(sessionId)
+      const active = this.maybeControl(sessionId)?.[key]
       if (!active?.size) return
       await Promise.all([...active])
     }
@@ -589,7 +638,7 @@ export class PiAcpAgent {
   /** Await a load's in-flight admission validation so a request about to commit observes its fences. */
   private async waitForSessionValidation(sessionId: string): Promise<void> {
     while (true) {
-      const pending = this.sessionValidations.get(sessionId)
+      const pending = this.maybeControl(sessionId)?.validation
       if (!pending) return
       await pending
     }
@@ -608,38 +657,54 @@ export class PiAcpAgent {
     validation: Promise<{ cwd: string; sessionFile: string; additionalDirectories: readonly string[] } | null>
     settle: () => void
   } {
-    const previous = this.sessionValidations.get(sessionId) ?? Promise.resolve()
+    const ctrl = this.control(sessionId)
+    const previous = ctrl.validation ?? Promise.resolve()
     let settle!: () => void
     const spanSettled = new Promise<void>(resolve => {
       settle = resolve
     })
     const tail = previous.then(() => spanSettled)
-    this.sessionValidations.set(sessionId, tail)
+    ctrl.validation = tail
     void tail.then(() => {
-      if (this.sessionValidations.get(sessionId) === tail) this.sessionValidations.delete(sessionId)
+      const current = this.maybeControl(sessionId)
+      if (current?.validation === tail) {
+        current.validation = undefined
+        this.pruneControl(sessionId)
+      }
     })
     const validation = previous.then(() => this.findStoredSession(sessionId, cwd))
     return { validation, settle }
   }
 
-  private async waitForConfigMutations(sessionId: string): Promise<void> {
+  private async waitForMutationQueue(key: MutationQueueKey, sessionId: string): Promise<void> {
     while (true) {
-      const tail = this.configMutationQueues.get(sessionId)
+      const tail = this.maybeControl(sessionId)?.[key]
       if (!tail) return
       await tail
     }
   }
 
-  private async waitForTitleMutations(sessionId: string): Promise<void> {
-    while (true) {
-      const tail = this.titleMutationQueues.get(sessionId)
-      if (!tail) return
-      await tail
-    }
+  private runExclusiveMutation<T>(key: MutationQueueKey, sessionId: string, operation: () => Promise<T>): Promise<T> {
+    const ctrl = this.control(sessionId)
+    const previous = ctrl[key] ?? Promise.resolve()
+    const result = previous.then(operation)
+    const tail = result.then(
+      () => undefined,
+      () => undefined
+    )
+    ctrl[key] = tail
+    void tail.then(() => {
+      const current = this.maybeControl(sessionId)
+      if (current?.[key] === tail) {
+        current[key] = undefined
+        this.pruneControl(sessionId)
+      }
+    })
+    return result
   }
 
   private beginSessionClose(sessionId: string): Promise<void> {
-    const inProgress = this.closingSessions.get(sessionId)
+    const inProgress = this.maybeControl(sessionId)?.closing
     if (inProgress) return inProgress
 
     this.bumpCancellationEpoch(sessionId)
@@ -657,31 +722,33 @@ export class PiAcpAgent {
         // the final sweep: waiting for them earlier would deadlock behind the
         // same teardown, skipping them would acknowledge a close around a
         // resume that still spawns its child.
-        await this.waitForActive(this.activeResumes, sessionId)
-        await this.waitForActive(this.activeLoads, sessionId)
+        await this.waitForActive('activeResumes', sessionId)
+        await this.waitForActive('activeLoads', sessionId)
         // Config and title mutations are tracked as neither prompts nor loads;
         // their queue tails are the only record of pending writes, so drain
         // them before the final sweep.
-        await this.waitForConfigMutations(sessionId)
-        await this.waitForTitleMutations(sessionId)
+        await this.waitForMutationQueue('configQueue', sessionId)
+        await this.waitForMutationQueue('titleQueue', sessionId)
         await this.closeSessionResources(sessionId)
         this.clearSessionChildConfig(sessionId)
       })
       .finally(() => {
-        if (this.closingSessions.get(sessionId) === closing) {
-          this.closingSessions.delete(sessionId)
+        const ctrl = this.maybeControl(sessionId)
+        if (ctrl?.closing === closing) {
+          ctrl.closing = undefined
+          this.pruneControl(sessionId)
         }
         this.cleanupCancellationEpoch(sessionId)
         this.cleanupSessionAdmissionState(sessionId)
       })
-    this.closingSessions.set(sessionId, closing)
+    this.control(sessionId).closing = closing
     return closing
   }
 
   private async closeSessionResources(sessionId: string): Promise<void> {
     let session = this.sessions.maybeGet(sessionId)
     if (!session) {
-      const restoring = this.restoringSessions.get(sessionId)
+      const restoring = this.maybeControl(sessionId)?.restoring
       if (restoring) {
         try {
           session = await restoring
@@ -704,7 +771,7 @@ export class PiAcpAgent {
       await shutdown
     }
 
-    await this.waitForActive(this.activePrompts, sessionId)
+    await this.waitForActive('activePrompts', sessionId)
   }
 
   /**
@@ -720,7 +787,7 @@ export class PiAcpAgent {
    * would deadlock the transaction it is waiting for.
    */
   private assertNotDeleting(sessionId: string): void {
-    if (!this.deletingSessions.has(sessionId)) return
+    if (!this.maybeControl(sessionId)?.deleting) return
     throw RequestError.requestCancelled({}, `session is being deleted: ${sessionId}`)
   }
 
@@ -765,8 +832,8 @@ export class PiAcpAgent {
         // settles; wait instead of destroying it mid-flight. Loads themselves
         // never wait here (they would wait on their own tracking): they own
         // generation-guarded teardown of whatever survives their fencing.
-        if (!opts.loadOwned && this.activeLoads.has(sessionId)) {
-          await this.waitForActive(this.activeLoads, sessionId)
+        if (!opts.loadOwned && this.maybeControl(sessionId)?.activeLoads?.size) {
+          await this.waitForActive('activeLoads', sessionId)
           continue
         }
         // Retire the differently configured child through the normal teardown
@@ -776,7 +843,7 @@ export class PiAcpAgent {
         return replaced
       }
 
-      const inFlight = this.restoringSessions.get(sessionId)
+      const inFlight = this.maybeControl(sessionId)?.restoring
       if (inFlight) {
         const session = await inFlight
         this.assertRequestedSessionCwd(session.cwd, opts?.cwd)
@@ -798,11 +865,15 @@ export class PiAcpAgent {
    * generation-checked so a later registration is never dropped.
    */
   private async registeredRestore(sessionId: string, restore: Promise<PiAcpSession>): Promise<PiAcpSession> {
-    this.restoringSessions.set(sessionId, restore)
+    this.control(sessionId).restoring = restore
     try {
       return await restore
     } finally {
-      if (this.restoringSessions.get(sessionId) === restore) this.restoringSessions.delete(sessionId)
+      const ctrl = this.maybeControl(sessionId)
+      if (ctrl?.restoring === restore) {
+        ctrl.restoring = undefined
+        this.pruneControl(sessionId)
+      }
     }
   }
 
@@ -817,7 +888,7 @@ export class PiAcpAgent {
    * registration and continue on the fresh child.
    */
   private async restoreSessionReplacingChild(sessionId: string, opts: SessionRestoreOpts): Promise<PiAcpSession> {
-    const observedEpoch = this.cancellationEpochs.get(sessionId) ?? 0
+    const observedEpoch = this.maybeControl(sessionId)?.cancellationEpoch ?? 0
     const replacement = (async () => {
       // Retire the differently configured child. This mirrors the teardown in
       // closeSessionResources but never awaits in-flight restores (this window
@@ -845,7 +916,8 @@ export class PiAcpAgent {
       // soon as their close finishes -- and a completed delete surfaces below
       // as resource-not-found because the fresh restore re-reads the store.
       this.assertNotDeleting(sessionId)
-      if (this.closingSessions.has(sessionId) || (this.cancellationEpochs.get(sessionId) ?? 0) !== observedEpoch) {
+      const ctrl = this.maybeControl(sessionId)
+      if (ctrl?.closing || (ctrl?.cancellationEpoch ?? 0) !== observedEpoch) {
         throw RequestError.requestCancelled(
           {},
           `session closed, cancelled, or superseded by a load while restoring: ${sessionId}`
@@ -967,11 +1039,12 @@ export class PiAcpAgent {
       throw error
     }
 
+    const ctrl = this.maybeControl(sessionId)
     if (
       (opts?.systemPrompt !== undefined || opts?.mcpServers !== undefined) &&
       session.proc === proc &&
-      !this.closingSessions.has(sessionId) &&
-      !this.deletingSessions.has(sessionId)
+      !ctrl?.closing &&
+      !ctrl?.deleting
     ) {
       this.recordSessionChildConfig(sessionId, {
         ...(opts?.systemPrompt !== undefined ? { systemPrompt } : {}),
@@ -1001,12 +1074,12 @@ export class PiAcpAgent {
   private async restoreSessionAwaitingLoads(sessionId: string, opts?: SessionRestoreOpts): Promise<PiAcpSession> {
     while (true) {
       this.assertCloseAdmissionCurrent(sessionId, opts?.closeAdmission)
-      await this.waitForActive(this.activeLoads, sessionId)
+      await this.waitForActive('activeLoads', sessionId)
       // The load wait above can straddle a close admission.
       this.assertCloseAdmissionCurrent(sessionId, opts?.closeAdmission)
       // Root-less restores re-read surviving state each retry (per-iteration
       // baseline); a root-changing resume keeps its admission-time baseline.
-      const baseline = opts?.loadArrivalBaseline ?? this.loadArrivals.get(sessionId) ?? 0
+      const baseline = opts?.loadArrivalBaseline ?? this.maybeControl(sessionId)?.loadArrival ?? 0
       const session = await this.restoreSession(sessionId, opts)
 
       // A validating load admitted mid-restore must land its fences before
@@ -1015,7 +1088,7 @@ export class PiAcpAgent {
 
       // A load can begin after the wait resolves but while restoration is in
       // flight. Never hand its provisional process to resume/config callers.
-      if (!this.activeLoads.has(sessionId) && !this.supersededByValidLoad(sessionId, baseline)) {
+      if (!this.maybeControl(sessionId)?.activeLoads?.size && !this.supersededByValidLoad(sessionId, baseline)) {
         return session
       }
       if (hasSessionChildConfig(opts)) {
@@ -1026,10 +1099,10 @@ export class PiAcpAgent {
         }
         // An older load is still settling: wait and retry so these newer
         // settings replace its surviving child.
-        await this.waitForActive(this.activeLoads, sessionId)
+        await this.waitForActive('activeLoads', sessionId)
         continue
       }
-      await this.waitForActive(this.activeLoads, sessionId)
+      await this.waitForActive('activeLoads', sessionId)
     }
   }
 
@@ -1268,7 +1341,7 @@ export class PiAcpAgent {
     assertSourceActive()
 
     const forkOp = this.track(
-      this.activeForkSources,
+      'activeForkSources',
       sourceSessionId,
       async () => {
         assertSourceActive()
@@ -1389,7 +1462,7 @@ export class PiAcpAgent {
   }
 
   prompt(params: PromptRequest, signal?: AbortSignal): Promise<PromptResponse> {
-    const cancellationEpoch = this.cancellationEpochs.get(params.sessionId) ?? 0
+    const cancellationEpoch = this.maybeControl(params.sessionId)?.cancellationEpoch ?? 0
 
     return this.trackPrompt(params.sessionId, async () => {
       // The exact session instance this prompt ran on. A late RPC timeout
@@ -1497,7 +1570,7 @@ export class PiAcpAgent {
           const completed = await session.runCommand(async ctx => {
             const response = await runBuiltinCommand(session, cmd, args, ctx, argsString, {
               persistExplicitTitle: (title, isCommandCancelled) =>
-                this.runExclusiveTitleMutation(session.sessionId, async () => {
+                this.runExclusiveMutation('titleQueue', session.sessionId, async () => {
                   if (isCommandCancelled() || isCancelledNow()) return null
                   this.assertNotDeleting(session.sessionId)
                   if (typeof this.store.isTombstoned === 'function' && this.store.isTombstoned(session.sessionId)) {
@@ -1516,7 +1589,7 @@ export class PiAcpAgent {
                     snapshot,
                     rollback: async () => {
                       if (!revision || typeof this.store.rollbackExplicitTitle !== 'function') return
-                      await this.runExclusiveTitleMutation(session.sessionId, async () => {
+                      await this.runExclusiveMutation('titleQueue', session.sessionId, async () => {
                         try {
                           this.store.rollbackExplicitTitle(session.sessionId, revision, previousTitle)
                         } catch {
@@ -1562,13 +1635,14 @@ export class PiAcpAgent {
 
   async cancel(params: CancelNotification): Promise<void> {
     const session = this.sessions.maybeGet(params.sessionId)
+    const ctrl = this.maybeControl(params.sessionId)
     const observable =
       session ||
-      this.activePrompts.has(params.sessionId) ||
-      this.activeLoads.has(params.sessionId) ||
-      this.restoringSessions.has(params.sessionId) ||
-      this.closingSessions.has(params.sessionId) ||
-      this.deletingSessions.has(params.sessionId)
+      ctrl?.activePrompts?.size ||
+      ctrl?.activeLoads?.size ||
+      ctrl?.restoring ||
+      ctrl?.closing ||
+      ctrl?.deleting
     if (!observable) return
 
     this.bumpCancellationEpoch(params.sessionId)
@@ -1665,7 +1739,7 @@ export class PiAcpAgent {
   ): Promise<void> {
     this.assertLoadActive(session.sessionId, generation)
     await session.sendSessionUpdate(update, {
-      isStale: () => this.loadGenerations.get(session.sessionId) !== generation
+      isStale: () => this.maybeControl(session.sessionId)?.loadGeneration !== generation
     })
     this.assertLoadActive(session.sessionId, generation)
   }
@@ -1713,10 +1787,10 @@ export class PiAcpAgent {
     if (this.isForkOpening(params.sessionId)) {
       throw RequestError.resourceNotFound(params.sessionId)
     }
-    if (this.closingSessions.has(params.sessionId)) {
+    if (this.maybeControl(params.sessionId)?.closing) {
       throw RequestError.requestCancelled({}, `session is being closed: ${params.sessionId}`)
     }
-    // Synchronous arrival ordinal (see loadArrivals).
+    // Synchronous arrival ordinal (see SessionControl.loadArrival).
     const arrival = this.nextLoadArrival(params.sessionId)
 
     // A wrong-but-valid cwd must reject before the destructive fencing below
@@ -1730,7 +1804,7 @@ export class PiAcpAgent {
     if (existing) {
       this.assertRequestedSessionCwd(existing.cwd, cwd)
     } else {
-      const closeAdmission = this.closeAdmissionGenerations.get(params.sessionId) ?? 0
+      const closeAdmission = this.maybeControl(params.sessionId)?.closeAdmissionGeneration ?? 0
       // Publish the span on the gate chain before the first await: waiters
       // observe this load's fences, and a same-turn arrival cannot overwrite
       // the pending tail.
@@ -1741,10 +1815,11 @@ export class PiAcpAgent {
         this.assertRequestedSessionCwd(record.cwd, cwd)
         // A close/delete that landed while this load validated owns the
         // session: fail closed instead of re-opening behind it.
-        if (this.deletingSessions.has(params.sessionId)) {
+        const postValidationCtrl = this.maybeControl(params.sessionId)
+        if (postValidationCtrl?.deleting) {
           throw RequestError.requestCancelled({}, `session is being deleted: ${params.sessionId}`)
         }
-        if ((this.closeAdmissionGenerations.get(params.sessionId) ?? 0) !== closeAdmission) {
+        if ((postValidationCtrl?.closeAdmissionGeneration ?? 0) !== closeAdmission) {
           throw RequestError.requestCancelled(
             {},
             `session superseded by a concurrent load or close while loading: ${params.sessionId}`
@@ -1766,7 +1841,7 @@ export class PiAcpAgent {
 
     this.bumpCancellationEpoch(params.sessionId)
     const generation = this.bumpLoadGeneration(params.sessionId)
-    this.validLoadArrivals.set(params.sessionId, arrival)
+    this.control(params.sessionId).validLoadArrival = arrival
 
     const runLoad = (
       finalizeReplay?: (assertActive?: () => void) => Promise<void>,
@@ -1785,7 +1860,8 @@ export class PiAcpAgent {
           // close. A later session/close can therefore invalidate and await this
           // whole operation instead of coalescing with only the teardown.
           const existing = this.sessions.maybeGet(params.sessionId)
-          if (existing || this.restoringSessions.has(params.sessionId) || this.activePrompts.has(params.sessionId)) {
+          const ctrl = this.maybeControl(params.sessionId)
+          if (existing || ctrl?.restoring || ctrl?.activePrompts?.size) {
             await this.closeSessionResources(params.sessionId)
             this.assertLoadActive(params.sessionId, generation)
             discardEngineUpdates?.()
@@ -1890,12 +1966,12 @@ export class PiAcpAgent {
     if (this.isForkOpening(params.sessionId)) {
       throw RequestError.resourceNotFound(params.sessionId)
     }
-    if (this.closingSessions.has(params.sessionId)) {
+    if (this.maybeControl(params.sessionId)?.closing) {
       throw RequestError.requestCancelled({}, `session is being closed: ${params.sessionId}`)
     }
     // Admission-time arrival baseline: only a valid load arriving after it
     // supersedes these roots (older or invalid loads never do).
-    const loadArrivalBaseline = this.loadArrivals.get(params.sessionId) ?? 0
+    const loadArrivalBaseline = this.maybeControl(params.sessionId)?.loadArrival ?? 0
 
     // Tracked from admission so a later close/delete drains this whole
     // operation before acknowledging: an intentional same-tick resume+close
@@ -1924,7 +2000,7 @@ export class PiAcpAgent {
         if (opts?.onAvailableCommands) {
           const availableCommands = await this.resolveAvailableCommands(session, { throwIfUnavailable: true })
           this.assertNotDeleting(params.sessionId)
-          if (this.closingSessions.has(params.sessionId)) {
+          if (this.maybeControl(params.sessionId)?.closing) {
             throw RequestError.requestCancelled({}, `session is being closed: ${params.sessionId}`)
           }
           opts.onAvailableCommands(availableCommands)
@@ -1970,7 +2046,7 @@ export class PiAcpAgent {
    * failure starts a fresh transaction.
    */
   private beginSessionDelete(sessionId: string): Promise<void> {
-    const inProgress = this.deletingSessions.get(sessionId)
+    const inProgress = this.maybeControl(sessionId)?.deleting
     if (inProgress) return inProgress
 
     const deleting = Promise.resolve()
@@ -1985,7 +2061,7 @@ export class PiAcpAgent {
         // Drain any in-flight forks reading this source before waiting on
         // retired processes so any late-discovered retired fork child alias is
         // awaited before unlinking.
-        await this.waitForActive(this.activeForkSources, sessionId)
+        await this.waitForActive('activeForkSources', sessionId)
 
         // pi appends to its session file by path, reopening it per write, so a
         // child that is still exiting recreates a file deleted underneath it as
@@ -2009,13 +2085,15 @@ export class PiAcpAgent {
         }
       })
       .finally(() => {
-        if (this.deletingSessions.get(sessionId) === deleting) {
-          this.deletingSessions.delete(sessionId)
+        const ctrl = this.maybeControl(sessionId)
+        if (ctrl?.deleting === deleting) {
+          ctrl.deleting = undefined
+          this.pruneControl(sessionId)
         }
         this.cleanupCancellationEpoch(sessionId)
         this.cleanupSessionAdmissionState(sessionId)
       })
-    this.deletingSessions.set(sessionId, deleting)
+    this.control(sessionId).deleting = deleting
     return deleting
   }
 
@@ -2029,12 +2107,8 @@ export class PiAcpAgent {
   private isSessionActivelyOpen(sessionId: string): boolean {
     if (this.isForkOpening(sessionId)) return false
     const live = this.peekSession(sessionId)
-    return (
-      live !== undefined &&
-      !this.closingSessions.has(sessionId) &&
-      !this.deletingSessions.has(sessionId) &&
-      !this.activeLoads.has(sessionId)
-    )
+    const ctrl = this.maybeControl(sessionId)
+    return live !== undefined && !ctrl?.closing && !ctrl?.deleting && !ctrl?.activeLoads?.size
   }
 
   async sessionStatus(params: SessionStatusRequest): Promise<SessionStatusResponse> {
@@ -2084,20 +2158,6 @@ export class PiAcpAgent {
     }
   }
 
-  private runExclusiveTitleMutation<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
-    const previous = this.titleMutationQueues.get(sessionId) ?? Promise.resolve()
-    const result = previous.then(operation)
-    const tail = result.then(
-      () => undefined,
-      () => undefined
-    )
-    this.titleMutationQueues.set(sessionId, tail)
-    void tail.then(() => {
-      if (this.titleMutationQueues.get(sessionId) === tail) this.titleMutationQueues.delete(sessionId)
-    })
-    return result
-  }
-
   async setSessionTitle(params: SetSessionTitleRequest): Promise<SetSessionTitleResponse> {
     const sessionId = typeof params?.sessionId === 'string' && params.sessionId ? params.sessionId : null
     if (!sessionId) {
@@ -2113,7 +2173,7 @@ export class PiAcpAgent {
 
     this.assertNotDeleting(sessionId)
 
-    return this.runExclusiveTitleMutation(sessionId, async () => {
+    return this.runExclusiveMutation('titleQueue', sessionId, async () => {
       this.assertNotDeleting(sessionId)
 
       const live = this.sessions.peek(sessionId)
@@ -2155,13 +2215,14 @@ export class PiAcpAgent {
 
       // The ACP explicit title is committed; never fail after this point.
       const activeLive = this.sessions.peek(sessionId)
-      if (activeLive && !this.closingSessions.has(sessionId) && !this.deletingSessions.has(sessionId)) {
+      const isClosingOrDeleting = () => {
+        const ctrl = this.maybeControl(sessionId)
+        return Boolean(ctrl?.closing || ctrl?.deleting)
+      }
+      if (activeLive && !isClosingOrDeleting()) {
         await activeLive.applyCommittedExplicitTitle(
           title,
-          () =>
-            this.sessions.peek(sessionId) !== activeLive ||
-            this.closingSessions.has(sessionId) ||
-            this.deletingSessions.has(sessionId)
+          () => this.sessions.peek(sessionId) !== activeLive || isClosingOrDeleting()
         )
       }
 
@@ -2198,13 +2259,14 @@ export class PiAcpAgent {
       const commands = toAvailableCommandsFromPiGetCommands(pi)
       return mergeCommands(builtinAvailableCommands(), commands)
     } catch (error) {
+      const ctrl = this.maybeControl(session.sessionId)
       if (
         opts?.throwIfUnavailable &&
         (error instanceof PiRpcRequestTimeoutError ||
           error instanceof PiRpcClosedError ||
           session.isUnavailable() ||
-          this.closingSessions.has(session.sessionId) ||
-          this.deletingSessions.has(session.sessionId))
+          ctrl?.closing ||
+          ctrl?.deleting)
       ) {
         throw toRequestError(error)
       }
@@ -2239,25 +2301,6 @@ export class PiAcpAgent {
     }
   }
 
-  /**
-   * Serialize model/thinking-level writes per session: a concurrent mutation
-   * must not slip between another write's support check, set command, and
-   * post-write verification.
-   */
-  private runExclusiveConfigMutation<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
-    const previous = this.configMutationQueues.get(sessionId) ?? Promise.resolve()
-    const result = previous.then(operation)
-    const tail = result.then(
-      () => undefined,
-      () => undefined
-    )
-    this.configMutationQueues.set(sessionId, tail)
-    void tail.then(() => {
-      if (this.configMutationQueues.get(sessionId) === tail) this.configMutationQueues.delete(sessionId)
-    })
-    return result
-  }
-
   async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
     const configId = String(params.configId)
 
@@ -2282,11 +2325,12 @@ export class PiAcpAgent {
     // Restoring first preserves resource-not-found precedence and prevents
     // concurrent mutations from interleaving; the close fence below keeps a
     // close/delete (admitted before or after) from restoring behind its back.
-    if (this.closingSessions.has(params.sessionId) || this.deletingSessions.has(params.sessionId)) {
+    const ctrl = this.maybeControl(params.sessionId)
+    if (ctrl?.closing || ctrl?.deleting) {
       throw RequestError.requestCancelled({}, `session closed while configuring: ${params.sessionId}`)
     }
-    const closeAdmission = this.closeAdmissionGenerations.get(params.sessionId) ?? 0
-    const configOptions = await this.runExclusiveConfigMutation(params.sessionId, async () => {
+    const closeAdmission = ctrl?.closeAdmissionGeneration ?? 0
+    const configOptions = await this.runExclusiveMutation('configQueue', params.sessionId, async () => {
       const session = await this.restoreSessionAwaitingLoads(params.sessionId, { closeAdmission })
       // A close admitted while the restore was in flight must not have its
       // freshly restored child written to or published on.

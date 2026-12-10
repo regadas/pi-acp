@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PiAcpAgent } from '../../src/acp/agent.js'
+import type { SessionManager } from '../../src/acp/session-manager.js'
 import { PiAcpSession } from '../../src/acp/session.js'
-import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+import { FakeAgentSideConnection, FakePiRpcProcess, FakeSessionManager, asAgentConn, tick } from '../helpers/fakes.js'
 
 // pi writes its `prompt` acceptance response only after preflight succeeds, and
 // that preflight can run extension input hooks and overflow compaction for
@@ -20,23 +21,6 @@ function deferred<T = void>() {
     reject = rej
   })
   return { promise, resolve, reject }
-}
-
-class FakeSessions {
-  readonly evicted: string[] = []
-
-  constructor(private readonly session: PiAcpSession) {}
-  maybeGet(_id: string) {
-    return this.session
-  }
-  get(_id: string) {
-    return this.session
-  }
-  evictIfCurrent(sessionId: string, expected: PiAcpSession) {
-    if (expected !== this.session) return false
-    this.evicted.push(sessionId)
-    return true
-  }
 }
 
 function makeSession(conn: FakeAgentSideConnection, proc: FakePiRpcProcess): PiAcpSession {
@@ -145,8 +129,6 @@ function withQueuedFollowUp(proc: FakePiRpcProcess) {
   }
 }
 
-const tick = () => new Promise(resolve => setImmediate(resolve))
-
 test('PiAcpSession: cancelling a prompt still in pi preflight quarantines instead of trusting abort', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
@@ -209,8 +191,8 @@ for (const cancellation of ['session', 'request']) {
     const pi = withDelayedPreflight(proc)
 
     const agent = new PiAcpAgent(asAgentConn(conn))
-    const sessions = new FakeSessions(session)
-    ;(agent as unknown as { sessions: FakeSessions }).sessions = sessions
+    const sessions = new FakeSessionManager(session)
+    ;(agent as unknown as { sessions: SessionManager }).sessions = sessions.asSessionManager()
     const controller = new AbortController()
     const prompt = agent.prompt({ sessionId: 's1', prompt: [{ type: 'text', text: 'hello' }] }, controller.signal)
     await pi.written
@@ -237,8 +219,8 @@ for (const cancellation of ['queued', 'already aborted']) {
     t.after(() => session.dispose())
     const pi = withDelayedPreflight(proc)
     const agent = new PiAcpAgent(asAgentConn(conn))
-    const sessions = new FakeSessions(session)
-    ;(agent as unknown as { sessions: FakeSessions }).sessions = sessions
+    const sessions = new FakeSessionManager(session)
+    ;(agent as unknown as { sessions: SessionManager }).sessions = sessions.asSessionManager()
 
     const first = agent.prompt({ sessionId: 's1', prompt: [{ type: 'text', text: 'first' }] })
     await pi.written
@@ -322,8 +304,8 @@ test('PiAcpAgent: a cancelled queued follow-up evicts the session so the next re
   const pi = withQueuedFollowUp(proc)
 
   const agent = new PiAcpAgent(asAgentConn(conn))
-  const sessions = new FakeSessions(session)
-  ;(agent as any).sessions = sessions
+  const sessions = new FakeSessionManager(session)
+  ;(agent as unknown as { sessions: SessionManager }).sessions = sessions.asSessionManager()
 
   const prompt = agent.prompt({ sessionId: 's1', prompt: [{ type: 'text', text: 'hello' }] } as any)
   await tick()

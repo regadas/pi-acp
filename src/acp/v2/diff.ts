@@ -120,7 +120,7 @@ export function buildGitPatch(path: string, oldText: string | null, newText: str
     }
   }
 
-  if (!isWellFormedUtf16(path)) return undefined
+  if (!path.isWellFormed()) return undefined
   const qpath = quoteGitPatchPath(path)
 
   if (oldText === null) {
@@ -175,21 +175,7 @@ export function buildGitPatch(path: string, oldText: string | null, newText: str
 }
 
 function isValidText(text: string): boolean {
-  return isWellFormedUtf16(text) && !text.includes('\0')
-}
-
-function isWellFormedUtf16(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i)
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0
-      if (next < 0xdc00 || next > 0xdfff) return false
-      i++
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return false
-    }
-  }
-  return true
+  return text.isWellFormed() && !text.includes('\0')
 }
 
 function splitLines(text: string): SplitFile {

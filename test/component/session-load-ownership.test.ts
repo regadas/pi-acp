@@ -1,19 +1,17 @@
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { PiAcpAgent } from '../../src/acp/agent.js'
-import type { SessionStore } from '../../src/acp/session-store.js'
 import { SessionManager } from '../../src/acp/session-manager.js'
-import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
+import { FakeAgentSideConnection, FakeSessionStore, asAgentConn, tick } from '../helpers/fakes.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 
 // Isolated workspace: repository-local .pi settings/commands must not leak in.
 const TEST_CWD = mkdtempSync(join(tmpdir(), 'pi-acp-load-ownership-cwd-'))
-
-const tick = () => new Promise(resolve => setImmediate(resolve))
+after(() => rmSync(TEST_CWD, { recursive: true, force: true }))
 
 function deferred<T = void>() {
   let resolve!: (value: T) => void
@@ -25,12 +23,13 @@ function deferred<T = void>() {
   return { promise, resolve, reject }
 }
 
-class FakeStore {
-  get(_sessionId: string) {
-    return { sessionId: 's1', cwd: TEST_CWD, sessionFile: '/tmp/s.jsonl', updatedAt: new Date().toISOString() }
-  }
-  upsert() {}
-  delete() {}
+function makeStore() {
+  return new FakeSessionStore({
+    sessionId: 's1',
+    cwd: TEST_CWD,
+    sessionFile: '/tmp/s.jsonl',
+    updatedAt: new Date().toISOString()
+  }).asSessionStore()
 }
 
 type LoadOwnershipProcOptions = {
@@ -121,9 +120,9 @@ function withMockSpawn<T>(procs: MockProc[], run: () => Promise<T>): Promise<T> 
 
 function makeAgent() {
   const conn = new FakeAgentSideConnection()
-  const agent = new PiAcpAgent(asAgentConn(conn), new FakeStore() as unknown as SessionStore)
+  const agent = new PiAcpAgent(asAgentConn(conn), makeStore())
   ;(agent as any).scheduleDeferred = () => {}
-  const manager = (agent as any).sessions as SessionManager
+  const manager = (agent as unknown as { sessions: SessionManager }).sessions
   return { agent, conn, manager }
 }
 
@@ -284,7 +283,7 @@ test('session/load replay and concurrent live updates share one delivery order',
     }
   })
 
-  const agent = new PiAcpAgent(asAgentConn(conn), new FakeStore() as unknown as SessionStore)
+  const agent = new PiAcpAgent(asAgentConn(conn), makeStore())
   ;(agent as any).scheduleDeferred = () => {}
 
   await withMockSpawn([proc], async () => {

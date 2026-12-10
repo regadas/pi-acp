@@ -402,7 +402,6 @@ const runTck = async ({ tckDir, adapter, passthrough, deadline }) =>
     const registryDir = join(dirs.root, 'agent-registry')
     try {
       await mkdir(join(dirs.agentDir, 'extensions'), { recursive: true })
-      await mkdir(join(dirs.root, 'tmp'))
       await mkdir(registryDir, { recursive: true })
       await writeFile(
         join(dirs.agentDir, 'settings.json'),
@@ -420,9 +419,6 @@ const runTck = async ({ tckDir, adapter, passthrough, deadline }) =>
     // keeps the pinned checkout itself unwritten.
     const env = {
       ...isolatedEnv(withoutUntrustedOverrides(process.env), dirs),
-      TMPDIR: join(dirs.root, 'tmp'),
-      TMP: join(dirs.root, 'tmp'),
-      TEMP: join(dirs.root, 'tmp'),
       UV_CACHE_DIR: join(dirs.root, 'uv-cache'),
       UV_PYTHON_INSTALL_DIR: join(dirs.root, 'uv-python'),
       UV_PROJECT_ENVIRONMENT: join(dirs.root, 'tck-venv'),

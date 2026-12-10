@@ -21,9 +21,8 @@ export default [
   ...tseslint.configs.recommended,
 
   {
-    // Test doubles deliberately reach private seams. These two legacy parsers
-    // remain boundary-only exceptions; other production sites are line-scoped.
-    files: ['test/**/*.ts', 'src/acp/auth-required.ts', 'src/acp/pi-commands.ts'],
+    // Test doubles deliberately reach private seams; production sites stay line-scoped if ever needed.
+    files: ['test/**/*.ts'],
     rules: { '@typescript-eslint/no-explicit-any': 'off' }
   },
 

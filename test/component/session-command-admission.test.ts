@@ -2,31 +2,15 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { PiAcpAgent } from '../../src/acp/agent.js'
+import type { SessionManager } from '../../src/acp/session-manager.js'
 import { PiAcpSession } from '../../src/acp/session.js'
-import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+import { FakeAgentSideConnection, FakePiRpcProcess, FakeSessionManager, asAgentConn, tick } from '../helpers/fakes.js'
 
 // Adapter-handled commands reach pi through manual RPCs that pi will not abort,
 // so one must never start while an autonomous extension run owns the event
 // stream: the command keeps its FIFO slot (holding later prompts back) until
 // that run reaches its authoritative `agent_settled` boundary, and fails closed
 // if it never arrives.
-
-class FakeSessions {
-  readonly evicted: string[] = []
-
-  constructor(private readonly session: PiAcpSession) {}
-  maybeGet(_id: string) {
-    return this.session
-  }
-  get(_id: string) {
-    return this.session
-  }
-  evictIfCurrent(sessionId: string, expected: PiAcpSession) {
-    if (expected !== this.session) return false
-    this.evicted.push(sessionId)
-    return true
-  }
-}
 
 function makeAgent(proc: FakePiRpcProcess, opts?: { deferredAdmissionTimeoutMs?: number }) {
   const conn = new FakeAgentSideConnection()
@@ -40,8 +24,8 @@ function makeAgent(proc: FakePiRpcProcess, opts?: { deferredAdmissionTimeoutMs?:
       : {})
   })
   const agent = new PiAcpAgent(asAgentConn(conn))
-  const sessions = new FakeSessions(session)
-  ;(agent as any).sessions = sessions as any
+  const sessions = new FakeSessionManager(session)
+  ;(agent as unknown as { sessions: SessionManager }).sessions = sessions.asSessionManager()
   return { agent, conn, session, sessions }
 }
 
@@ -57,7 +41,6 @@ function queueStates(conn: FakeAgentSideConnection): Array<{ queueDepth?: number
   })
 }
 
-const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 /** A pi whose compaction RPC is observable and resolves on demand. */

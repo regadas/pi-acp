@@ -45,7 +45,7 @@ function escapedTextByteLength(text: string): number {
   return bytes
 }
 
-export type BashToolCallStartParams = {
+type BashToolCallStartParams = {
   sessionUpdate: 'tool_call' | 'tool_call_update'
   toolCallId: string
   toolName: string
@@ -55,7 +55,7 @@ export type BashToolCallStartParams = {
   clearLocations?: boolean
 }
 
-export type BashOutputUpdateParams = {
+type BashOutputUpdateParams = {
   toolCallId: string
   status: 'in_progress' | 'completed' | 'failed'
   result: unknown
@@ -334,14 +334,14 @@ export class SessionBashTracker {
     rawText: string,
     imageBearing: boolean
   ): ToolCallContent[] | null {
-    const coords = bashOutputSnapshot(result, rawText).coords
+    const totalBytes = bashOutputSnapshot(result, rawText).totalBytes
     const last = this.genericBashEmittedMeasure.get(toolCallId)
     let bytes: number
-    if (coords !== undefined) {
-      if (last?.native === true && !imageBearing && coords.totalBytes - last.bytes < this.genericBashCoalesceBytes) {
+    if (totalBytes !== undefined) {
+      if (last?.native === true && !imageBearing && totalBytes - last.bytes < this.genericBashCoalesceBytes) {
         return null
       }
-      bytes = coords.totalBytes
+      bytes = totalBytes
     } else {
       bytes = escapedTextByteLength(rawText)
       if (!bytes && !imageBearing) return null
@@ -349,7 +349,7 @@ export class SessionBashTracker {
     }
     const content = bashOrderedContent(result)
     if (!content.length) return null
-    this.genericBashEmittedMeasure.set(toolCallId, { native: coords !== undefined, bytes })
+    this.genericBashEmittedMeasure.set(toolCallId, { native: totalBytes !== undefined, bytes })
     return content
   }
 }

@@ -168,7 +168,9 @@ for (const admission of ['idle', 'staged', 'cancelled'] as const) {
     const dispatch = proc.prompt.bind(proc)
     proc.prompt = async (...args) => {
       cardPresentAtDispatch.push(
-        (session as unknown as { currentToolCalls: Map<string, string> }).currentToolCalls.has('autonomous-partial')
+        (session as unknown as { tools: { currentToolCalls: Map<string, string> } }).tools.currentToolCalls.has(
+          'autonomous-partial'
+        )
       )
       await dispatch(...args)
     }

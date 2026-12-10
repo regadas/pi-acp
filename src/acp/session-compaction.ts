@@ -1,6 +1,7 @@
 import type { ContentBlock } from '@agentclientprotocol/sdk/unstable'
 import { randomUUID } from 'node:crypto'
 import type { PiRpcEvent } from '../pi-rpc/process.js'
+import { stringProp } from '../pi-rpc/protocol.js'
 import type { AcpSessionNotification, AcpSessionUpdate } from './client.js'
 import { extractCompactionSummary, formatManualCompactionLegacyText, sanitizeErrorDetail } from './translate/notices.js'
 
@@ -19,12 +20,12 @@ type ManualCompactionState = {
   card: CompactionCard | null
 }
 
-export type CompactionLifecycle = {
+type CompactionLifecycle = {
   isCancelled: () => boolean
   getTerminalFailure: () => Error | null
 }
 
-export type CompactionCommandSender = {
+type CompactionCommandSender = {
   sendSessionUpdate(params: AcpSessionNotification): Promise<void>
 }
 
@@ -360,9 +361,4 @@ export class SessionCompactionTracker {
       }
     })
   }
-}
-
-function stringProp(source: Record<string, unknown>, key: string): string | null {
-  const value = source[key]
-  return typeof value === 'string' ? value : null
 }

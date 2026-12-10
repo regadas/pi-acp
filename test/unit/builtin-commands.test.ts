@@ -1,19 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PiAcpAgent } from '../../src/acp/agent.js'
+import type { SessionManager } from '../../src/acp/session-manager.js'
 import { PiAcpSession } from '../../src/acp/session.js'
 import { encodeTitleWidget, TITLE_WIDGET } from '../../src/acp/session-title.js'
-import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn, lastAgentMessageText } from '../helpers/fakes.js'
-
-class FakeSessions {
-  constructor(private readonly session: any) {}
-  maybeGet(_id: string) {
-    return this.session
-  }
-  get(_id: string) {
-    return this.session
-  }
-}
+import {
+  FakeAgentSideConnection,
+  FakePiRpcProcess,
+  FakeSessionManager,
+  asAgentConn,
+  lastAgentMessageText,
+  tick
+} from '../helpers/fakes.js'
 
 function makeSession(conn: FakeAgentSideConnection, proc: FakePiRpcProcess): PiAcpSession {
   return new PiAcpSession({
@@ -24,13 +22,22 @@ function makeSession(conn: FakeAgentSideConnection, proc: FakePiRpcProcess): PiA
   })
 }
 
+function makeAgent(
+  conn: FakeAgentSideConnection,
+  proc: FakePiRpcProcess
+): { agent: PiAcpAgent; session: PiAcpSession } {
+  const session = makeSession(conn, proc)
+  const agent = new PiAcpAgent(asAgentConn(conn))
+  ;(agent as unknown as { sessions: SessionManager }).sessions = new FakeSessionManager(session).asSessionManager()
+  return { agent, session }
+}
+
 test('PiAcpAgent: /steering is handled adapter-side', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess() as any
   proc.getState = async () => ({ steeringMode: 'one-at-a-time' })
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const { agent } = makeAgent(conn, proc)
 
   const res = await agent.prompt({
     sessionId: 's1',
@@ -62,8 +69,7 @@ test('PiAcpAgent: /autocompact rejects an unknown argument without mutating the 
     applied.push(enabled)
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const { agent } = makeAgent(conn, proc)
 
   const res = await agent.prompt({
     sessionId: 's1',
@@ -97,8 +103,7 @@ test('PiAcpAgent: /autocompact applies explicit aliases and toggles the current 
     applied.push(enabled)
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const { agent } = makeAgent(conn, proc)
 
   const prompt = (text: string) => agent.prompt({ sessionId: 's1', prompt: [{ type: 'text', text }] } as any)
 
@@ -131,15 +136,13 @@ test('PiAcpAgent: /model, /thinking and /clear are guidance-only and never reach
   for (const [cmd, pattern] of Object.entries(guidance)) {
     const conn = new FakeAgentSideConnection()
     const proc = new FakePiRpcProcess() as any
-    const session = makeSession(conn, proc)
-    const agent = new PiAcpAgent(asAgentConn(conn))
-    ;(agent as any).sessions = new FakeSessions(session) as any
+    const { agent, session } = makeAgent(conn, proc)
     try {
       const res = agent.prompt({
         sessionId: 's1',
         prompt: [{ type: 'text', text: `/${cmd} ignored argument` }]
       } as any)
-      await new Promise(resolve => setTimeout(resolve, 0))
+      await tick()
       assert.equal(proc.prompts.length, 0, `/${cmd} must be answered locally, not sent to pi as a raw prompt`)
       proc.emit({ type: 'agent_start' })
       proc.emit({ type: 'agent_settled' })
@@ -154,15 +157,13 @@ test('PiAcpAgent: /model, /thinking and /clear are guidance-only and never reach
 test('PiAcpAgent: a slash command outside the builtin inventory still routes to pi verbatim', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess() as any
-  const session = makeSession(conn, proc)
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(session) as any
+  const { agent, session } = makeAgent(conn, proc)
   try {
     const res = agent.prompt({
       sessionId: 's1',
       prompt: [{ type: 'text', text: '/pi-extension-template arg' }]
     } as any)
-    await new Promise(resolve => setTimeout(resolve, 0))
+    await tick()
     proc.emit({ type: 'agent_start' })
     proc.emit({ type: 'agent_settled' })
     assert.equal((await res).stopReason, 'end_turn')
@@ -185,8 +186,7 @@ test('PiAcpAgent: /name sets session display name adapter-side', async () => {
     setTo = name
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const { agent } = makeAgent(conn, proc)
 
   const res = await agent.prompt({
     sessionId: 's1',
@@ -221,8 +221,7 @@ test('PiAcpAgent: /name and /compact preserve the raw free-text remainder', asyn
     steering.push(mode)
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const { agent } = makeAgent(conn, proc)
 
   const prompt = (text: string) => agent.prompt({ sessionId: 's1', prompt: [{ type: 'text', text }] } as any)
 
@@ -254,8 +253,7 @@ test('PiAcpAgent: /name outranks a title the extension generates afterwards', as
     names.push(name)
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const { agent } = makeAgent(conn, proc)
 
   await agent.prompt({ sessionId: 's1', prompt: [{ type: 'text', text: '/name Mine' }] } as any)
 
@@ -267,7 +265,7 @@ test('PiAcpAgent: /name outranks a title the extension generates afterwards', as
     widgetKey: TITLE_WIDGET,
     widgetLines: encodeTitleWidget('Generated')
   })
-  await new Promise(resolve => setTimeout(resolve, 0))
+  await tick()
 
   const shown = conn.updates
     .map(update => (update as any).update)
@@ -286,8 +284,7 @@ test('PiAcpAgent: a failed /name keeps a name the user set earlier', async () =>
     names.push(name)
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const { agent } = makeAgent(conn, proc)
 
   // The first rename sticks; the second fails. The earlier name must still
   // outrank a generated title, so the failed attempt restores the latch.
@@ -301,7 +298,7 @@ test('PiAcpAgent: a failed /name keeps a name the user set earlier', async () =>
     widgetKey: TITLE_WIDGET,
     widgetLines: encodeTitleWidget('Generated Title')
   })
-  await new Promise(resolve => setTimeout(resolve, 0))
+  await tick()
 
   const shown = conn.updates
     .map(update => (update as any).update)
@@ -318,8 +315,7 @@ test('PiAcpAgent: a failed /name leaves the session open to a generated title', 
     throw new Error('unknown command: set_session_name')
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(makeSession(conn, proc)) as any
+  const { agent } = makeAgent(conn, proc)
 
   const res = await agent.prompt({ sessionId: 's1', prompt: [{ type: 'text', text: '/name Mine' }] } as any)
   assert.equal(res.stopReason, 'end_turn')
@@ -333,7 +329,7 @@ test('PiAcpAgent: a failed /name leaves the session open to a generated title', 
     widgetKey: TITLE_WIDGET,
     widgetLines: encodeTitleWidget('Generated')
   })
-  await new Promise(resolve => setTimeout(resolve, 0))
+  await tick()
 
   const shown = conn.updates
     .map(update => (update as any).update)

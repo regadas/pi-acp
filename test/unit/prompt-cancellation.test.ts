@@ -29,7 +29,7 @@ function deferredRestore(agent: PiAcpAgent, conn: FakeAgentSideConnection, proc:
     conn: asAgentConn(conn)
   })
 
-  ;((agent as any).restoringSessions as Map<string, Promise<PiAcpSession>>).set(sessionId, restore.promise)
+  ;(agent as any).control(sessionId).restoring = restore.promise
   return { restore, session }
 }
 

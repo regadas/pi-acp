@@ -49,7 +49,8 @@ function pendingDialog(method: 'select' | 'confirm' | 'input' | 'editor') {
     answer: () => answer(),
     emit: (timeout: unknown = 25) =>
       proc.emit({ type: 'extension_ui_request', id: 'dialog', method, options: ['a'], timeout }),
-    pendingCount: () => (session as unknown as { pendingUiRequests: Map<string, unknown> }).pendingUiRequests.size
+    pendingCount: () =>
+      (session as unknown as { ui: { pendingUiRequests: Map<string, unknown> } }).ui.pendingUiRequests.size
   }
 }
 

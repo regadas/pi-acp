@@ -109,6 +109,11 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+export function stringProp(source: Record<string, unknown>, key: string): string | null {
+  const value = source[key]
+  return typeof value === 'string' ? value : null
+}
+
 /** Decode untrusted NDJSON once; malformed records are ignored explicitly. */
 export function decodePiRecord(value: unknown): DecodedPiRecord | null {
   if (!isPlainObject(value)) return null

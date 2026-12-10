@@ -7,6 +7,69 @@ import { normalizeExplicitTitle } from './session-title.js'
 import { piRecord } from '../pi-rpc/protocol.js'
 import { appendPathSegments, resolvePhysicalPath } from '../pi-rpc/raw-path.js'
 
+/** Parse adapter built-in arguments with simple single/double quote support. */
+export function parseCommandArgs(argsString: string): string[] {
+  const args: string[] = []
+  let current = ''
+  let quote: '"' | "'" | null = null
+  for (const char of argsString) {
+    if (quote) {
+      if (char === quote) quote = null
+      else current += char
+    } else if (char === '"' || char === "'") quote = char
+    else if (/\s/.test(char)) {
+      if (current) args.push(current)
+      current = ''
+    } else current += char
+  }
+  if (current) args.push(current)
+  return args
+}
+
+type PiRpcCommandInfo = {
+  name?: unknown
+  description?: unknown
+  source?: unknown
+  location?: unknown
+  path?: unknown
+}
+
+function describeFallback(c: PiRpcCommandInfo): string {
+  const source = typeof c.source === 'string' ? c.source : ''
+  const location = typeof c.location === 'string' ? c.location : ''
+
+  const parts: string[] = []
+  if (source) parts.push(source)
+  if (location) parts.push(location)
+
+  return parts.length ? `(${parts.join(':')})` : '(command)'
+}
+
+export function toAvailableCommandsFromPiGetCommands(data: unknown): AvailableCommand[] {
+  const root = data as { commands?: unknown; data?: { commands?: unknown } } | null | undefined
+  const commandsRaw: PiRpcCommandInfo[] = Array.isArray(root?.commands)
+    ? root.commands
+    : Array.isArray(root?.data?.commands)
+      ? root.data.commands
+      : []
+
+  const out: AvailableCommand[] = []
+
+  for (const c of commandsRaw) {
+    const name = typeof c?.name === 'string' ? c.name.trim() : ''
+    if (!name || name === 'pi-acp-control') continue
+
+    const desc = typeof c?.description === 'string' ? c.description.trim() : ''
+
+    out.push({
+      name,
+      description: desc || describeFallback(c)
+    })
+  }
+
+  return out
+}
+
 export function builtinAvailableCommands(): AvailableCommand[] {
   return [
     {

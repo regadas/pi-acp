@@ -715,7 +715,7 @@ test('PR 1B: corrupt .title sidecar appearing before post-upsert read in restore
   }
 })
 
-test('PR 1B: cancelled /name waiting on titleMutationQueues never writes sidecar or calls Pi setSessionName', async () => {
+test('PR 1B: cancelled /name waiting on title mutation queue never writes sidecar or calls Pi setSessionName', async () => {
   const originalSpawn = PiRpcProcess.spawn
   const store = new SessionStore(storePath)
   const sessionFile = writeSessionJsonl('cancel-title-queue', testCwd)
@@ -771,7 +771,7 @@ test('PR 1B: cancelled /name waiting on titleMutationQueues never writes sidecar
     })
     await onInfoBlocked
 
-    // Start /name while titleMutationQueues is held, then cancel it before the gate opens.
+    // Start /name while title mutation queue is held, then cancel it before the gate opens.
     const controller = new AbortController()
     const slashPromise = agentRef!.prompt(
       { sessionId: 'cancel-title-queue', prompt: [{ type: 'text', text: '/name Cancelled Name' }] },
@@ -789,7 +789,7 @@ test('PR 1B: cancelled /name waiting on titleMutationQueues never writes sidecar
     assert.equal(
       store.get('cancel-title-queue')?.explicitTitle,
       'Saved Title',
-      'cancelled /name queued on titleMutationQueues must not overwrite saved title on disk'
+      'cancelled /name queued on title mutation queue must not overwrite saved title on disk'
     )
     assert.equal(mirrored.includes('Cancelled Name'), false, 'cancelled /name must never call Pi setSessionName')
   } finally {

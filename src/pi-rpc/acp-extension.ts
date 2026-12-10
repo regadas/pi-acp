@@ -244,30 +244,21 @@ function startsWithoutConversation(entries: unknown[]): boolean {
   })
 }
 
+type SessionLivenessHost = { version?: unknown; register?: (provider: Provider) => () => void }
+
 /** Adapter-owned bridge to pi-subagents' optional v1 host liveness/stop contracts. */
 export default function acpExtension(pi: Pi): void {
   const globals = globalThis as Record<symbol, unknown>
-  const previous = globals[REGISTRY] as { version?: unknown; register?: (provider: Provider) => () => void } | undefined
-  if (previous !== undefined && (previous.version !== 1 || typeof previous.register !== 'function'))
+  const previous = globals[REGISTRY] as SessionLivenessHost | undefined
+  if (previous !== undefined && (previous?.version !== 1 || typeof previous?.register !== 'function'))
     throw new Error('Incompatible session-liveness host')
-  const providers = new Set<Provider>()
-  const registry = {
-    version: 1,
-    register(provider: Provider) {
-      if (typeof provider.sessionId !== 'string' || typeof provider.isActive !== 'function') {
-        throw new Error('Unsupported session-liveness provider')
-      }
-      const release = previous?.register?.(provider)
-      if (provider.name === 'pi-subagents') providers.add(provider)
-      return () => {
-        providers.delete(provider)
-        release?.()
-      }
-    }
-  }
-  globals[REGISTRY] = registry
-  let owner: string | null = null
-  let context: Context | null = null
+  registerClientResources(pi, globals)
+  registerTitleGenerator(pi)
+  registerPlanTool(pi)
+  registerSubagentCompletion(pi, globals, previous)
+}
+
+function registerClientResources(pi: Pi, globals: Record<symbol, unknown>): void {
   // Workspace roots are process-start configuration passed by the adapter;
   // instruction files are read per run so changed files are picked up.
   // Supported pi reloads extensions (moduleCache:false) and re-runs this
@@ -317,6 +308,239 @@ export default function acpExtension(pi: Pi): void {
       }
     }
   }
+
+  let pendingOverridePrompt:
+    { options: { sections?: Record<string, string>; forceSystemPrompt?: string }; basePrompt: string } | undefined
+
+  const formatOverridePrompt = (basePrompt: string, rawMcpSection: unknown): string => {
+    const mcpSection = typeof rawMcpSection === 'string' && rawMcpSection.trim() ? rawMcpSection : undefined
+    return mcpSection ? `${basePrompt}\n\n${mcpSection}` : basePrompt
+  }
+
+  pi.on('before_agent_start', event => {
+    pendingOverridePrompt = undefined
+    const sections = event.systemPromptOptions?.sections
+    const workspaceSection = buildWorkspaceInstructionsSection(readWorkspaceInstructions(workspaceRoots))
+    if (sections) {
+      if (workspaceSection) sections[WORKSPACE_INSTRUCTIONS_SECTION] = workspaceSection
+      else delete sections[WORKSPACE_INSTRUCTIONS_SECTION]
+      if (clientSystemPrompt?.mode === 'append') {
+        sections[CLIENT_SYSTEM_PROMPT_SECTION] = clientSystemPrompt.text
+      } else {
+        delete sections[CLIENT_SYSTEM_PROMPT_SECTION]
+      }
+    }
+    if (!clientSystemPrompt) return
+    if (clientSystemPrompt.mode === 'append') {
+      if (sections) return
+      return {
+        systemPrompt: event.systemPrompt
+          ? `${event.systemPrompt}\n\n${clientSystemPrompt.text}`
+          : clientSystemPrompt.text
+      }
+    }
+    const basePrompt = [clientSystemPrompt.text, workspaceSection]
+      .filter((part): part is string => Boolean(part))
+      .join('\n\n')
+    // CLI extensions run before Pi's built-in MCP extension; retain the shared
+    // options reference so agent_start can refresh forceSystemPrompt once
+    // builtin:mcp has populated sections.mcp_servers.
+    if (event.systemPromptOptions) {
+      pendingOverridePrompt = { options: event.systemPromptOptions, basePrompt }
+    }
+    return {
+      systemPrompt: formatOverridePrompt(basePrompt, sections?.mcp_servers)
+    }
+  })
+
+  pi.on('agent_start', () => {
+    if (pendingOverridePrompt) {
+      const { options, basePrompt } = pendingOverridePrompt
+      pendingOverridePrompt = undefined
+      const refreshed = formatOverridePrompt(basePrompt, options.sections?.mcp_servers)
+      if (options.forceSystemPrompt !== refreshed) options.forceSystemPrompt = refreshed
+    }
+  })
+
+  pi.on('agent_settled', () => {
+    pendingOverridePrompt = undefined
+  })
+}
+
+function registerTitleGenerator(pi: Pi): void {
+  // Titles are generated here, in pi's own process: no second process, no
+  // duplicate credential resolution. The adapter publishes the result after its
+  // own precedence checks, so an explicit name always wins.
+  let titleContext: string | undefined
+  // The first real prompt: what the provisional title is taken from.
+  let titleFirstPrompt: string | undefined
+  let titleSettled = false
+  let titleAskedAtPrompt = false
+  let titleExplicit = false
+  pi.on('session_start', (_event, ctx) => {
+    // Fail closed: a restored conversation, or one pi cannot describe, is never
+    // titled.
+    const entries = ctx.sessionManager.getEntries?.()
+    if (entries && startsWithoutConversation(entries)) return
+    titleExplicit = true
+    titleSettled = true
+  })
+  /** The cheap title model: the Codex/Claude agents never title with the session's
+   *  model. `PI_ACP_TITLE_MODEL` pins one; otherwise the cheapest authenticated
+   *  catalogue model wins, and the session's own model is the last resort. */
+  const titleModel = (ctx: Context): unknown => {
+    const registry = ctx.modelRegistry
+    if (!registry) return ctx.model
+    const wanted = process.env[TITLE_MODEL_ENV]?.trim()
+    if (wanted) {
+      const separator = wanted.indexOf('/')
+      const found = separator > 0 ? registry.find?.(wanted.slice(0, separator), wanted.slice(separator + 1)) : undefined
+      if (found) return found
+    }
+    let cheapest: { model: unknown; cost: number } | undefined
+    for (const model of registry.getAvailable?.() ?? []) {
+      const record = model as { cost?: { input?: unknown; output?: unknown }; type?: unknown }
+      if (record.type !== undefined && record.type !== 'chat') continue
+      const input = Number(record.cost?.input)
+      const output = Number(record.cost?.output)
+      if (!Number.isFinite(input) || !Number.isFinite(output)) continue
+      if (registry.hasConfiguredAuth?.(model) === false) continue
+      const cost = input + output
+      if (!cheapest || cost < cheapest.cost) cheapest = { model, cost }
+    }
+    return cheapest?.model ?? ctx.model
+  }
+
+  const generateTitle = (firstPrompt: string, description: string, ctx: Context): void => {
+    if (titleSettled || titleExplicit) return
+    // Provisional title first, taken from the user's own first message (the
+    // collected context also carries the assistant's reply).
+    const provisional = firstMessageTitle(firstPrompt)
+    if (provisional) ctx.ui.setWidget(TITLE_WIDGET, encodeTitleWidget(provisional, true))
+
+    const registry = ctx.modelRegistry
+    const model = registry ? titleModel(ctx) : undefined
+    if (!registry || !model) return
+    titleSettled = true
+    // Reopened when the attempt yields nothing, so a later prompt retries.
+    const reopenTitle = () => {
+      titleSettled = false
+    }
+    void registry
+      .complete(
+        model,
+        {
+          messages: [
+            {
+              role: 'user',
+              content: [{ type: 'text', text: buildTitlePrompt(description) }],
+              timestamp: Date.now()
+            }
+          ]
+        },
+        // Generous: a reasoning model spends most of this on thinking before the JSON.
+        { maxTokens: 512, cacheRetention: 'none', signal: AbortSignal.timeout(TITLE_TIMEOUT_MS) }
+      )
+      .then(response => {
+        if (response.stopReason === 'aborted') return reopenTitle()
+        const raw = response.content
+          .filter(part => part.type === 'text')
+          .map(part => part.text ?? '')
+          .join('\n')
+        const title = titleFromModelOutput(raw)
+        if (!title) return reopenTitle()
+        ctx.ui.setWidget(TITLE_WIDGET, encodeTitleWidget(title))
+      })
+      .catch(reopenTitle)
+  }
+
+  /** The user's or pi's own session name outranks any generated title. */
+  pi.on('session_info_changed', event => {
+    const name = (event as { name?: unknown }).name
+    if (typeof name !== 'string' || !name.trim()) return
+    titleExplicit = true
+    titleSettled = true
+  })
+
+  pi.on('input', (event, ctx) => {
+    if (titleExplicit || titleSettled) return
+    if (typeof event.text !== 'string') return
+    const text = titleSourceText(event.source, event.text)
+    if (!text) return
+    // Bounded, newline-framed excerpt: the model reads this as a conversation.
+    titleContext = appendTitleContext(titleContext, `\n${text}\n`)
+    titleFirstPrompt ??= text
+    titleAskedAtPrompt = false
+    // An opener like "hi" has no title in it: title at the end of the turn instead.
+    if (text.length < MIN_TITLE_CONTEXT_LENGTH) return
+    titleAskedAtPrompt = true
+    // Fire and forget: a title must never delay the prompt it describes.
+    generateTitle(titleFirstPrompt, text, ctx)
+  })
+
+  // Collected for the turn-end title only; the adapter owns the transcript.
+  pi.on('message_end', (event, _ctx) => {
+    if (titleFirstPrompt === undefined || titleSettled || titleExplicit) return
+    const message = (event as { message?: { role?: unknown; content?: unknown } }).message
+    if (message?.role !== 'assistant') return
+    const text = messageText(message.content)
+    if (text) titleContext = appendTitleContext(titleContext, text)
+  })
+
+  // A turn is titleable only when it carried a real user prompt.
+  pi.on('agent_settled', (_event, ctx) => {
+    if (titleFirstPrompt === undefined || titleAskedAtPrompt) return
+    const description = titleContext?.trim() ?? ''
+    if (description.length < MIN_TITLE_CONTEXT_LENGTH) return
+    generateTitle(titleFirstPrompt, description, ctx)
+  })
+}
+
+function registerPlanTool(pi: Pi): void {
+  pi.registerTool({
+    name: ACP_PLAN_TOOL_NAME,
+    label: 'Update ACP execution plan',
+    description:
+      'Display, update, or remove an execution plan in the ACP client UI. ' +
+      'Use proactively for non-trivial multi-step work (3+ steps) with type "items" (passing the full checklist each time, keeping one item in_progress and marking items completed as you finish; empty entries removes it), ' +
+      'or type "markdown" (with optional file path) when asked for a plan, and type "remove" to dismiss a plan. ' +
+      'Skip trivial 1-2 step requests, and defer to any other planning or todo tool the user or project instructs you to use. ' +
+      'planId defaults to "plan"; use distinct IDs to maintain separate plans.',
+    parameters: ACP_PLAN_TOOL_PARAMETERS,
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const baseCwd = typeof ctx?.cwd === 'string' && ctx.cwd ? ctx.cwd : process.cwd()
+      const details = validateAcpPlanInput(params, baseCwd)
+      return {
+        content: [{ type: 'text', text: formatAcpPlanSummary(details) }],
+        details
+      }
+    }
+  })
+}
+
+function registerSubagentCompletion(
+  pi: Pi,
+  globals: Record<symbol, unknown>,
+  previous: SessionLivenessHost | undefined
+): void {
+  const providers = new Set<Provider>()
+  const registry = {
+    version: 1,
+    register(provider: Provider) {
+      if (typeof provider.sessionId !== 'string' || typeof provider.isActive !== 'function') {
+        throw new Error('Unsupported session-liveness provider')
+      }
+      const release = previous?.register?.(provider)
+      if (provider.name === 'pi-subagents') providers.add(provider)
+      return () => {
+        providers.delete(provider)
+        release?.()
+      }
+    }
+  }
+  globals[REGISTRY] = registry
+  let owner: string | null = null
+  let context: Context | null = null
   let cancelling = false
   let admission: { id: string } | undefined
   let expectedInput: { text: string; hasImages: boolean } | undefined
@@ -856,184 +1080,18 @@ export default function acpExtension(pi: Pi): void {
       }
     }
   })
-  // Titles are generated here, in pi's own process: no second process, no
-  // duplicate credential resolution. The adapter publishes the result after its
-  // own precedence checks, so an explicit name always wins.
-  let titleContext: string | undefined
-  // The first real prompt: what the provisional title is taken from.
-  let titleFirstPrompt: string | undefined
-  let titleSettled = false
-  let titleAskedAtPrompt = false
-  let titleExplicit = false
-  pi.on('session_start', (_event, ctx) => {
-    // Fail closed: a restored conversation, or one pi cannot describe, is never
-    // titled.
-    const entries = ctx.sessionManager.getEntries?.()
-    if (entries && startsWithoutConversation(entries)) return
-    titleExplicit = true
-    titleSettled = true
-  })
-  /** The cheap title model: the Codex/Claude agents never title with the session's
-   *  model. `PI_ACP_TITLE_MODEL` pins one; otherwise the cheapest authenticated
-   *  catalogue model wins, and the session's own model is the last resort. */
-  const titleModel = (ctx: Context): unknown => {
-    const registry = ctx.modelRegistry
-    if (!registry) return ctx.model
-    const wanted = process.env[TITLE_MODEL_ENV]?.trim()
-    if (wanted) {
-      const separator = wanted.indexOf('/')
-      const found = separator > 0 ? registry.find?.(wanted.slice(0, separator), wanted.slice(separator + 1)) : undefined
-      if (found) return found
-    }
-    let cheapest: { model: unknown; cost: number } | undefined
-    for (const model of registry.getAvailable?.() ?? []) {
-      const record = model as { cost?: { input?: unknown; output?: unknown }; type?: unknown }
-      if (record.type !== undefined && record.type !== 'chat') continue
-      const input = Number(record.cost?.input)
-      const output = Number(record.cost?.output)
-      if (!Number.isFinite(input) || !Number.isFinite(output)) continue
-      if (registry.hasConfiguredAuth?.(model) === false) continue
-      const cost = input + output
-      if (!cheapest || cost < cheapest.cost) cheapest = { model, cost }
-    }
-    return cheapest?.model ?? ctx.model
-  }
-
-  const generateTitle = (firstPrompt: string, description: string, ctx: Context): void => {
-    if (titleSettled || titleExplicit) return
-    // Provisional title first, taken from the user's own first message (the
-    // collected context also carries the assistant's reply).
-    const provisional = firstMessageTitle(firstPrompt)
-    if (provisional) ctx.ui.setWidget(TITLE_WIDGET, encodeTitleWidget(provisional, true))
-
-    const registry = ctx.modelRegistry
-    const model = registry ? titleModel(ctx) : undefined
-    if (!registry || !model) return
-    titleSettled = true
-    // Reopened when the attempt yields nothing, so a later prompt retries.
-    const reopenTitle = () => {
-      titleSettled = false
-    }
-    void registry
-      .complete(
-        model,
-        {
-          messages: [
-            {
-              role: 'user',
-              content: [{ type: 'text', text: buildTitlePrompt(description) }],
-              timestamp: Date.now()
-            }
-          ]
-        },
-        // Generous: a reasoning model spends most of this on thinking before the JSON.
-        { maxTokens: 512, cacheRetention: 'none', signal: AbortSignal.timeout(TITLE_TIMEOUT_MS) }
-      )
-      .then(response => {
-        if (response.stopReason === 'aborted') return reopenTitle()
-        const raw = response.content
-          .filter(part => part.type === 'text')
-          .map(part => part.text ?? '')
-          .join('\n')
-        const title = titleFromModelOutput(raw)
-        if (!title) return reopenTitle()
-        ctx.ui.setWidget(TITLE_WIDGET, encodeTitleWidget(title))
-      })
-      .catch(reopenTitle)
-  }
-
-  /** The user's or pi's own session name outranks any generated title. */
-  pi.on('session_info_changed', event => {
-    const name = (event as { name?: unknown }).name
-    if (typeof name !== 'string' || !name.trim()) return
-    titleExplicit = true
-    titleSettled = true
-  })
-
-  pi.on('input', (event, ctx) => {
+  pi.on('input', event => {
     expectedInput =
       event.source === 'rpc' && admission && typeof event.text === 'string'
         ? { text: event.text, hasImages: false }
         : undefined
-    if (titleExplicit || titleSettled) return
-    if (typeof event.text !== 'string') return
-    const text = titleSourceText(event.source, event.text)
-    if (!text) return
-    // Bounded, newline-framed excerpt: the model reads this as a conversation.
-    titleContext = appendTitleContext(titleContext, `\n${text}\n`)
-    titleFirstPrompt ??= text
-    titleAskedAtPrompt = false
-    // An opener like "hi" has no title in it: title at the end of the turn instead.
-    if (text.length < MIN_TITLE_CONTEXT_LENGTH) return
-    titleAskedAtPrompt = true
-    // Fire and forget: a title must never delay the prompt it describes.
-    generateTitle(titleFirstPrompt, text, ctx)
   })
-
-  // Collected for the turn-end title only; the adapter owns the transcript.
-  pi.on('message_end', (event, _ctx) => {
-    if (titleFirstPrompt === undefined || titleSettled || titleExplicit) return
-    const message = (event as { message?: { role?: unknown; content?: unknown } }).message
-    if (message?.role !== 'assistant') return
-    const text = messageText(message.content)
-    if (text) titleContext = appendTitleContext(titleContext, text)
-  })
-
-  // A turn is titleable only when it carried a real user prompt.
-  pi.on('agent_settled', (_event, ctx) => {
-    if (titleFirstPrompt === undefined || titleAskedAtPrompt) return
-    const description = titleContext?.trim() ?? ''
-    if (description.length < MIN_TITLE_CONTEXT_LENGTH) return
-    generateTitle(titleFirstPrompt, description, ctx)
-  })
-
-  let pendingOverridePrompt:
-    { options: { sections?: Record<string, string>; forceSystemPrompt?: string }; basePrompt: string } | undefined
-
-  const formatOverridePrompt = (basePrompt: string, rawMcpSection: unknown): string => {
-    const mcpSection = typeof rawMcpSection === 'string' && rawMcpSection.trim() ? rawMcpSection : undefined
-    return mcpSection ? `${basePrompt}\n\n${mcpSection}` : basePrompt
-  }
-
   pi.on('before_agent_start', event => {
-    pendingOverridePrompt = undefined
     if (expectedInput !== undefined) {
       expectedInput =
         typeof event.prompt === 'string'
           ? { text: event.prompt, hasImages: Array.isArray(event.images) && event.images.length > 0 }
           : undefined
-    }
-    const sections = event.systemPromptOptions?.sections
-    const workspaceSection = buildWorkspaceInstructionsSection(readWorkspaceInstructions(workspaceRoots))
-    if (sections) {
-      if (workspaceSection) sections[WORKSPACE_INSTRUCTIONS_SECTION] = workspaceSection
-      else delete sections[WORKSPACE_INSTRUCTIONS_SECTION]
-      if (clientSystemPrompt?.mode === 'append') {
-        sections[CLIENT_SYSTEM_PROMPT_SECTION] = clientSystemPrompt.text
-      } else {
-        delete sections[CLIENT_SYSTEM_PROMPT_SECTION]
-      }
-    }
-    if (!clientSystemPrompt) return
-    if (clientSystemPrompt.mode === 'append') {
-      if (sections) return
-      return {
-        systemPrompt: event.systemPrompt
-          ? `${event.systemPrompt}\n\n${clientSystemPrompt.text}`
-          : clientSystemPrompt.text
-      }
-    }
-    const basePrompt = [clientSystemPrompt.text, workspaceSection]
-      .filter((part): part is string => Boolean(part))
-      .join('\n\n')
-    // CLI extensions run before Pi's built-in MCP extension; retain the shared
-    // options reference so agent_start can refresh forceSystemPrompt once
-    // builtin:mcp has populated sections.mcp_servers.
-    if (event.systemPromptOptions) {
-      pendingOverridePrompt = { options: event.systemPromptOptions, basePrompt }
-    }
-    return {
-      systemPrompt: formatOverridePrompt(basePrompt, sections?.mcp_servers)
     }
   })
   const recordWorkflowChild = (childId: unknown, parentId: unknown) => {
@@ -1272,12 +1330,6 @@ export default function acpExtension(pi: Pi): void {
     }
   })
   pi.on('agent_start', () => {
-    if (pendingOverridePrompt) {
-      const { options, basePrompt } = pendingOverridePrompt
-      pendingOverridePrompt = undefined
-      const refreshed = formatOverridePrompt(basePrompt, options.sections?.mcp_servers)
-      if (options.forceSystemPrompt !== refreshed) options.forceSystemPrompt = refreshed
-    }
     if (!modelActive) foregroundRun = false
     modelActive = true
   })
@@ -1285,7 +1337,6 @@ export default function acpExtension(pi: Pi): void {
     if (foregroundRun && event.message?.role === 'assistant') providerSeq = ++seq
   })
   pi.on('agent_settled', () => {
-    pendingOverridePrompt = undefined
     modelActive = false
     // A settlement the barrier did not release (rejected continuation, hard exit) is never success.
     if (owner && foregroundRun && !cancelling && required.size)
@@ -1455,25 +1506,6 @@ export default function acpExtension(pi: Pi): void {
           }
         ],
         details: { runIds: ids }
-      }
-    }
-  })
-  pi.registerTool({
-    name: ACP_PLAN_TOOL_NAME,
-    label: 'Update ACP execution plan',
-    description:
-      'Display, update, or remove an execution plan in the ACP client UI. ' +
-      'Use proactively for non-trivial multi-step work (3+ steps) with type "items" (passing the full checklist each time, keeping one item in_progress and marking items completed as you finish; empty entries removes it), ' +
-      'or type "markdown" (with optional file path) when asked for a plan, and type "remove" to dismiss a plan. ' +
-      'Skip trivial 1-2 step requests, and defer to any other planning or todo tool the user or project instructs you to use. ' +
-      'planId defaults to "plan"; use distinct IDs to maintain separate plans.',
-    parameters: ACP_PLAN_TOOL_PARAMETERS,
-    async execute(_id, params, _signal, _onUpdate, ctx) {
-      const baseCwd = typeof ctx?.cwd === 'string' && ctx.cwd ? ctx.cwd : process.cwd()
-      const details = validateAcpPlanInput(params, baseCwd)
-      return {
-        content: [{ type: 'text', text: formatAcpPlanSummary(details) }],
-        details
       }
     }
   })

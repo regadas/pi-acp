@@ -1,25 +1,27 @@
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { replaySessionHistory } from '../../src/acp/history-replay.js'
-import type { SessionStore } from '../../src/acp/session-store.js'
 import { PiAcpSession } from '../../src/acp/session.js'
 import { ACP_PLAN_TOOL_NAME } from '../../src/acp/translate/plans.js'
-import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+import { FakeAgentSideConnection, FakePiRpcProcess, FakeSessionStore, asAgentConn } from '../helpers/fakes.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 
 // Isolated workspace: repository-local .pi settings/commands must not leak in.
 const TEST_CWD = mkdtempSync(join(tmpdir(), 'pi-acp-load-entries-cwd-'))
+after(() => rmSync(TEST_CWD, { recursive: true, force: true }))
 
-class FakeStore {
-  get(_sessionId: string) {
-    return { sessionId: 's1', cwd: TEST_CWD, sessionFile: '/tmp/s.jsonl', updatedAt: new Date().toISOString() }
-  }
-  upsert() {}
+function makeStore() {
+  return new FakeSessionStore({
+    sessionId: 's1',
+    cwd: TEST_CWD,
+    sessionFile: '/tmp/s.jsonl',
+    updatedAt: new Date().toISOString()
+  }).asSessionStore()
 }
 
 function mockSpawn(snapshot: unknown) {
@@ -44,7 +46,7 @@ async function loadWith(snapshot: unknown, supportsTerminalOutputMeta = false): 
   ;(PiRpcProcess as any).spawn = mockSpawn(snapshot)
   try {
     const conn = new FakeAgentSideConnection()
-    const agent = new PiAcpAgent(asAgentConn(conn), new FakeStore() as unknown as SessionStore)
+    const agent = new PiAcpAgent(asAgentConn(conn), makeStore())
     await agent.initialize({
       protocolVersion: 1,
       clientCapabilities: supportsTerminalOutputMeta ? { _meta: { terminal_output: true } } : {}
@@ -407,7 +409,7 @@ test('PiAcpAgent: loadSession fails clearly on malformed entry snapshots instead
 
   for (const [label, snapshot] of Object.entries({ missingLeaf, duplicate, cycle })) {
     const conn = new FakeAgentSideConnection()
-    const agent = new PiAcpAgent(asAgentConn(conn), new FakeStore() as unknown as SessionStore)
+    const agent = new PiAcpAgent(asAgentConn(conn), makeStore())
     const originalSpawn = PiRpcProcess.spawn
     ;(PiRpcProcess as any).spawn = mockSpawn(snapshot)
     try {
@@ -427,7 +429,7 @@ test('PiAcpAgent: loadSession fails clearly on malformed entry snapshots instead
 
 test('PiAcpAgent: loadSession replays an empty session (null leaf) without updates', async () => {
   const conn = new FakeAgentSideConnection()
-  const agent = new PiAcpAgent(asAgentConn(conn), new FakeStore() as unknown as SessionStore)
+  const agent = new PiAcpAgent(asAgentConn(conn), makeStore())
   const originalSpawn = PiRpcProcess.spawn
   ;(PiRpcProcess as any).spawn = mockSpawn({ entries: [], leafId: null })
   try {

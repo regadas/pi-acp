@@ -1,38 +1,28 @@
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
-import { FakeAgentSideConnection, asAgentConn, fakeSessionConfigSync } from '../helpers/fakes.js'
+import type { SessionManager } from '../../src/acp/session-manager.js'
+import {
+  FakeAgentSideConnection,
+  FakeSessionManager,
+  asAgentConn,
+  fakeSessionConfigSync,
+  tick
+} from '../helpers/fakes.js'
 
 // Isolated workspace: repository-local .pi settings/commands must not leak in.
 const TEST_CWD = mkdtempSync(join(tmpdir(), 'pi-acp-config-mutations-'))
-
-class FakeSessions {
-  constructor(private readonly session: any) {}
-
-  async create() {
-    return this.session
-  }
-
-  maybeGet(sessionId: string) {
-    if (sessionId !== this.session.sessionId) return undefined
-    return this.session
-  }
-
-  get(sessionId: string) {
-    if (sessionId !== this.session.sessionId) throw new Error(`Unknown sessionId: ${sessionId}`)
-    return this.session
-  }
-}
+after(() => rmSync(TEST_CWD, { recursive: true, force: true }))
 
 function makeAgent(session: any) {
   const conn = new FakeAgentSideConnection()
   // Mutation publications flow through the session's ordered queue.
   session.updateSink = conn
   const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(session) as any
+  ;(agent as unknown as { sessions: SessionManager }).sessions = new FakeSessionManager(session).asSessionManager()
   return { agent, conn }
 }
 
@@ -205,7 +195,7 @@ test('setSessionConfigOption: serializes concurrent mutations (write then verify
   const first = agent.setSessionConfigOption({ sessionId: 's1', configId: 'thought_level', value: 'high' } as any)
   const second = agent.setSessionConfigOption({ sessionId: 's1', configId: 'thought_level', value: 'low' } as any)
 
-  await new Promise(resolve => setTimeout(resolve, 0))
+  await tick()
   assert.deepEqual(
     ops.filter(op => op.startsWith('set:')),
     ['set:high'],
@@ -325,7 +315,7 @@ test('config mutations serialize publication: a second write waits for the first
   const first = agent.setSessionConfigOption({ sessionId: 's1', configId: 'thought_level', value: 'high' } as any)
   const second = agent.setSessionConfigOption({ sessionId: 's1', configId: 'thought_level', value: 'low' } as any)
 
-  await new Promise(resolve => setTimeout(resolve, 0))
+  await tick()
   assert.deepEqual(
     ops.filter(op => op.startsWith('set:')),
     ['set:high'],

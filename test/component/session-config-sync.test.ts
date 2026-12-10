@@ -1,31 +1,18 @@
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk/unstable'
 import { PiAcpAgent } from '../../src/acp/agent.js'
+import type { SessionManager } from '../../src/acp/session-manager.js'
 import { PiAcpSession } from '../../src/acp/session.js'
 import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
-import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+import { FakeAgentSideConnection, FakePiRpcProcess, FakeSessionManager, asAgentConn, tick } from '../helpers/fakes.js'
 
 // Isolated workspace: repository-local .pi settings/commands must not leak in.
 const TEST_CWD = mkdtempSync(join(tmpdir(), 'pi-acp-config-sync-cwd-'))
-
-const tick = () => new Promise(resolve => setTimeout(resolve, 0))
-
-class FakeSessions {
-  constructor(private readonly session: PiAcpSession) {}
-
-  maybeGet(sessionId: string): PiAcpSession | undefined {
-    return sessionId === this.session.sessionId ? this.session : undefined
-  }
-
-  get(sessionId: string): PiAcpSession {
-    if (sessionId !== this.session.sessionId) throw new Error(`Unknown sessionId: ${sessionId}`)
-    return this.session
-  }
-}
+after(() => rmSync(TEST_CWD, { recursive: true, force: true }))
 
 function makeSession(conn: FakeAgentSideConnection, proc: FakePiRpcProcess): PiAcpSession {
   return new PiAcpSession({
@@ -131,7 +118,7 @@ test('PiAcpAgent: a thought-level mutation publishes exactly one config update d
 
   const session = makeSession(conn, proc)
   const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as unknown as { sessions: FakeSessions }).sessions = new FakeSessions(session)
+  ;(agent as unknown as { sessions: SessionManager }).sessions = new FakeSessionManager(session).asSessionManager()
 
   await agent.setSessionConfigOption({ sessionId: 's1', configId: 'thought_level', value: 'high' })
   await tick()
@@ -190,7 +177,7 @@ test('PiAcpAgent: a blocked update queue cannot deliver a stale configuration af
 
   const session = makeSession(conn, proc)
   const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as unknown as { sessions: FakeSessions }).sessions = new FakeSessions(session)
+  ;(agent as unknown as { sessions: SessionManager }).sessions = new FakeSessionManager(session).asSessionManager()
 
   // Out-of-band pi event: its probe reads `medium` and enqueues that update.
   proc.emit({ type: 'thinking_level_changed', level: 'medium' })
@@ -272,7 +259,7 @@ test('PiAcpAgent: a sync queued before a mutation is discarded even when its cal
 
   const session = makeSession(conn, proc)
   const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as unknown as { sessions: FakeSessions }).sessions = new FakeSessions(session)
+  ;(agent as unknown as { sessions: SessionManager }).sessions = new FakeSessionManager(session).asSessionManager()
 
   // 1. Block configurationSyncTail with an in-flight sync (what the
   //    `thinking_level_changed` handler invokes).
@@ -382,7 +369,7 @@ for (const boundary of ['handled', 'agent-settled', 'failed-agent-settled', 'com
       proc.availableThinkingLevels = ['off', 'medium', 'high']
       const session = makeSession(conn, proc)
       const agent = new PiAcpAgent(asAgentConn(conn))
-      ;(agent as unknown as { sessions: FakeSessions }).sessions = new FakeSessions(session)
+      ;(agent as unknown as { sessions: SessionManager }).sessions = new FakeSessionManager(session).asSessionManager()
       await session.syncSessionConfiguration()
       const switchModel = () => {
         if (change !== 'unchanged') proc.state = { ...proc.state, model: model('B') }
@@ -600,7 +587,9 @@ for (const boundary of ['prompt', 'failed-prompt', 'compact']) {
         proc.availableThinkingLevels = ['off', 'medium']
         const session = makeSession(conn, proc)
         const agent = new PiAcpAgent(asAgentConn(conn))
-        ;(agent as unknown as { sessions: FakeSessions }).sessions = new FakeSessions(session)
+        ;(agent as unknown as { sessions: SessionManager }).sessions = new FakeSessionManager(
+          session
+        ).asSessionManager()
         await session.syncSessionConfiguration()
         const selector = () =>
           configUpdates(conn).flatMap(update =>

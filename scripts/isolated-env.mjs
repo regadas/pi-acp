@@ -17,16 +17,18 @@ export async function withIsolation(prefix, run) {
     home: join(root, 'home'),
     workspace: join(root, 'workspace'),
     acpDir: join(root, 'pi-acp'),
-    agentDir: join(root, 'agent')
+    agentDir: join(root, 'agent'),
+    tmp: join(root, 'tmp')
   }
-  await Promise.all(
-    [dirs.home, dirs.workspace, dirs.acpDir, dirs.agentDir, join(dirs.home, '.config')].map(dir =>
-      mkdir(dir, { recursive: true })
-    )
-  )
+  let mkdirPromises = []
   try {
+    mkdirPromises = [dirs.home, dirs.workspace, dirs.acpDir, dirs.agentDir, dirs.tmp, join(dirs.home, '.config')].map(
+      dir => mkdir(dir, { recursive: true })
+    )
+    await Promise.all(mkdirPromises)
     return await run(dirs)
   } finally {
+    await Promise.allSettled(mkdirPromises)
     await rm(root, { recursive: true, force: true })
   }
 }
@@ -47,7 +49,10 @@ export function isolatedEnv(env, dirs) {
     USERPROFILE: dirs.home,
     XDG_CONFIG_HOME: join(dirs.home, '.config'),
     PI_ACP_DIR: dirs.acpDir,
-    PI_CODING_AGENT_DIR: dirs.agentDir
+    PI_CODING_AGENT_DIR: dirs.agentDir,
+    TMPDIR: dirs.tmp,
+    TMP: dirs.tmp,
+    TEMP: dirs.tmp
   }
   delete isolated.PI_ACP_PI_COMMAND
   delete isolated.PI_ACP_REEXEC

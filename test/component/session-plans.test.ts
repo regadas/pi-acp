@@ -1,20 +1,26 @@
 import test, { beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import { PiAcpAgent } from '../../src/acp/agent.js'
-import { createPiAcpProtocolRouter } from '../../src/acp/app.js'
 import { PiAcpSession } from '../../src/acp/session.js'
 import { SessionStore } from '../../src/acp/session-store.js'
 import { replaySessionHistory } from '../../src/acp/history-replay.js'
 import { ACP_PLAN_TOOL_NAME } from '../../src/acp/translate/plans.js'
-import { PiRpcProcess } from '../../src/pi-rpc/process.js'
+import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import extension from '../../src/pi-rpc/acp-extension.js'
-import { FakeAgentSideConnection, FakePiRpcProcess, acpStreamPair, asAgentConn } from '../helpers/fakes.js'
-
-const tick = () => new Promise(resolve => setTimeout(resolve, 0))
+import {
+  FakeAgentSideConnection,
+  FakePiRpcProcess,
+  FakeSessionStore,
+  asAgentConn,
+  connectV2TestClient,
+  createTempDir,
+  stubPiSpawn,
+  tick
+} from '../helpers/fakes.js'
 
 async function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined
@@ -36,33 +42,23 @@ async function waitFor(condition: () => boolean, label: string): Promise<void> {
   }
 }
 
-function connectV2(store?: SessionStore) {
-  const updates: v2.UpdateSessionNotification[] = []
-  const [agentSide, clientSide] = acpStreamPair()
-  createPiAcpProtocolRouter({ store }).connect(agentSide as unknown as v2.Stream)
-  const conn = v2
-    .client({ name: 'pi-acp-plan-v2-tests' })
-    .onNotification(v2.methods.client.session.update, ctx => {
-      updates.push(ctx.params)
-    })
-    .connect(clientSide as unknown as v2.Stream)
-  return {
-    conn,
-    updates,
-    received: (sessionUpdate: string) => updates.filter(u => u.update.sessionUpdate === sessionUpdate)
-  }
-}
-
 let oldAgentDir: string | undefined
 let oldAcpDir: string | undefined
+let testRoot: string
 let testCwd: string
 
 beforeEach(() => {
   oldAgentDir = process.env.PI_CODING_AGENT_DIR
   oldAcpDir = process.env.PI_ACP_DIR
-  process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), 'pi-acp-plan-agent-'))
-  process.env.PI_ACP_DIR = mkdtempSync(join(tmpdir(), 'pi-acp-plan-store-'))
-  testCwd = mkdtempSync(join(tmpdir(), 'pi-acp-plan-cwd-'))
+  testRoot = mkdtempSync(join(tmpdir(), 'pi-acp-plan-env-'))
+  const agentDir = join(testRoot, 'agent')
+  const acpDir = join(testRoot, 'store')
+  testCwd = join(testRoot, 'cwd')
+  mkdirSync(agentDir, { recursive: true })
+  mkdirSync(acpDir, { recursive: true })
+  mkdirSync(testCwd, { recursive: true })
+  process.env.PI_CODING_AGENT_DIR = agentDir
+  process.env.PI_ACP_DIR = acpDir
 })
 
 afterEach(() => {
@@ -70,6 +66,7 @@ afterEach(() => {
   else process.env.PI_CODING_AGENT_DIR = oldAgentDir
   if (oldAcpDir === undefined) delete process.env.PI_ACP_DIR
   else process.env.PI_ACP_DIR = oldAcpDir
+  rmSync(testRoot, { recursive: true, force: true })
 })
 
 test('acp-extension registers acp_plan, honors ctx.cwd, and preserves relative markdown paths', async () => {
@@ -144,155 +141,148 @@ test('acp-extension registers acp_plan, honors ctx.cwd, and preserves relative m
   }
 })
 
-test('initialize negotiates clientCapabilities.plan and suppresses acp_plan tool cards', async () => {
-  const originalSpawn = PiRpcProcess.spawn
+test('initialize negotiates clientCapabilities.plan and suppresses acp_plan tool cards', async t => {
   const sessionFile = join(testCwd, 's-plan.jsonl')
   writeFileSync(sessionFile, `${JSON.stringify({ type: 'session', id: 's-plan', cwd: testCwd })}\n`, 'utf8')
   const store = new SessionStore(join(process.env.PI_ACP_DIR!, 'session-map.json'))
   store.upsert({ sessionId: 's-plan', cwd: testCwd, sessionFile })
 
   const procs: FakePiRpcProcess[] = []
-  ;(PiRpcProcess as any).spawn = async () => {
+  stubPiSpawn(t, async () => {
     const proc = new FakePiRpcProcess()
     proc.terminateOnDispose = true
     proc.state = { sessionId: 's-plan', sessionFile, model: { provider: 'test', id: 'm1' }, thinkingLevel: 'off' }
     procs.push(proc)
     return proc
-  }
+  })
 
-  try {
-    // Client with `clientCapabilities.plan: {}` receives plan_update + plan_removed and no tool cards.
-    const connOn = new FakeAgentSideConnection()
-    const agentOn = new PiAcpAgent(asAgentConn(connOn), store)
-    await agentOn.initialize({ protocolVersion: 1, clientCapabilities: { plan: {} } })
-    await agentOn.newSession({ cwd: testCwd, mcpServers: [] })
-    const procOn = procs[0]!
+  // Client with `clientCapabilities.plan: {}` receives plan_update + plan_removed and no tool cards.
+  const connOn = new FakeAgentSideConnection()
+  const agentOn = new PiAcpAgent(asAgentConn(connOn), store)
+  await agentOn.initialize({ protocolVersion: 1, clientCapabilities: { plan: {} } })
+  await agentOn.newSession({ cwd: testCwd, mcpServers: [] })
+  const procOn = procs[0]!
 
-    procOn.emit({
-      type: 'message_update',
-      assistantMessageEvent: { type: 'toolcall_start', contentIndex: 0, id: 'call_p1', toolName: ACP_PLAN_TOOL_NAME }
-    })
-    procOn.emit({
-      type: 'tool_execution_start',
-      toolCallId: 'call_p1',
-      toolName: ACP_PLAN_TOOL_NAME,
-      args: { type: 'markdown', planId: 'spec', content: '# Plan' }
-    })
-    procOn.emit({
-      type: 'tool_execution_end',
-      toolCallId: 'call_p1',
-      toolName: ACP_PLAN_TOOL_NAME,
-      isError: false,
-      result: {
-        content: [{ type: 'text', text: 'Updated markdown plan "spec".' }],
-        details: { kind: 'acp_plan', type: 'markdown', planId: 'spec', content: '# Plan', path: 'PLAN.md' }
-      }
-    })
-    // Errored call emits neither a tool card nor a plan update.
-    procOn.emit({
-      type: 'tool_execution_start',
-      toolCallId: 'call_p2',
-      toolName: ACP_PLAN_TOOL_NAME,
-      args: { type: 'remove' }
-    })
-    procOn.emit({
-      type: 'tool_execution_end',
-      toolCallId: 'call_p2',
-      toolName: ACP_PLAN_TOOL_NAME,
-      isError: true,
-      result: { content: [{ type: 'text', text: 'invalid' }] }
-    })
-    procOn.emit({
-      type: 'tool_execution_end',
-      toolCallId: 'call_p3',
-      toolName: ACP_PLAN_TOOL_NAME,
-      isError: false,
-      result: {
-        content: [{ type: 'text', text: 'Removed plan "spec".' }],
-        details: { kind: 'acp_plan', type: 'remove', planId: 'spec' }
-      }
-    })
-    await tick()
+  procOn.emit({
+    type: 'message_update',
+    assistantMessageEvent: { type: 'toolcall_start', contentIndex: 0, id: 'call_p1', toolName: ACP_PLAN_TOOL_NAME }
+  })
+  procOn.emit({
+    type: 'tool_execution_start',
+    toolCallId: 'call_p1',
+    toolName: ACP_PLAN_TOOL_NAME,
+    args: { type: 'markdown', planId: 'spec', content: '# Plan' }
+  })
+  procOn.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'call_p1',
+    toolName: ACP_PLAN_TOOL_NAME,
+    isError: false,
+    result: {
+      content: [{ type: 'text', text: 'Updated markdown plan "spec".' }],
+      details: { kind: 'acp_plan', type: 'markdown', planId: 'spec', content: '# Plan', path: 'PLAN.md' }
+    }
+  })
+  // Errored call emits neither a tool card nor a plan update.
+  procOn.emit({
+    type: 'tool_execution_start',
+    toolCallId: 'call_p2',
+    toolName: ACP_PLAN_TOOL_NAME,
+    args: { type: 'remove' }
+  })
+  procOn.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'call_p2',
+    toolName: ACP_PLAN_TOOL_NAME,
+    isError: true,
+    result: { content: [{ type: 'text', text: 'invalid' }] }
+  })
+  procOn.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'call_p3',
+    toolName: ACP_PLAN_TOOL_NAME,
+    isError: false,
+    result: {
+      content: [{ type: 'text', text: 'Removed plan "spec".' }],
+      details: { kind: 'acp_plan', type: 'remove', planId: 'spec' }
+    }
+  })
+  await tick()
 
-    const kindsOn = connOn.updates.map(u => u.update.sessionUpdate)
-    assert.ok(!kindsOn.includes('tool_call'), 'acp_plan must not emit tool_call')
-    assert.ok(!kindsOn.includes('tool_call_update'), 'acp_plan must not emit tool_call_update')
-    assert.deepEqual(
-      connOn.updates.filter(u => u.update.sessionUpdate === 'plan_update' || u.update.sessionUpdate === 'plan_removed'),
-      [
-        {
-          sessionId: 's-plan',
-          update: {
-            sessionUpdate: 'plan_update',
-            plan: { type: 'markdown', planId: 'spec', content: '# Plan', path: join(testCwd, 'PLAN.md') }
-          }
-        },
-        {
-          sessionId: 's-plan',
-          update: { sessionUpdate: 'plan_removed', planId: 'spec' }
+  const kindsOn = connOn.updates.map(u => u.update.sessionUpdate)
+  assert.ok(!kindsOn.includes('tool_call'), 'acp_plan must not emit tool_call')
+  assert.ok(!kindsOn.includes('tool_call_update'), 'acp_plan must not emit tool_call_update')
+  assert.deepEqual(
+    connOn.updates.filter(u => u.update.sessionUpdate === 'plan_update' || u.update.sessionUpdate === 'plan_removed'),
+    [
+      {
+        sessionId: 's-plan',
+        update: {
+          sessionUpdate: 'plan_update',
+          plan: { type: 'markdown', planId: 'spec', content: '# Plan', path: join(testCwd, 'PLAN.md') }
         }
-      ]
-    )
-    agentOn.dispose()
+      },
+      {
+        sessionId: 's-plan',
+        update: { sessionUpdate: 'plan_removed', planId: 'spec' }
+      }
+    ]
+  )
+  agentOn.dispose()
 
-    // Legacy v1 client without `clientCapabilities.plan` gets legacy `plan` and text fallback, never `plan_update`.
-    const connOff = new FakeAgentSideConnection()
-    const agentOff = new PiAcpAgent(asAgentConn(connOff), store)
-    await agentOff.initialize({ protocolVersion: 1, clientCapabilities: {} })
-    await agentOff.newSession({ cwd: testCwd, mcpServers: [] })
-    const procOff = procs[1]!
-    procOff.emit({
-      type: 'tool_execution_end',
-      toolCallId: 'call_legacy_1',
-      toolName: ACP_PLAN_TOOL_NAME,
-      isError: false,
-      result: {
-        details: {
-          kind: 'acp_plan',
-          type: 'items',
-          planId: 'plan',
+  // Legacy v1 client without `clientCapabilities.plan` gets legacy `plan` and text fallback, never `plan_update`.
+  const connOff = new FakeAgentSideConnection()
+  const agentOff = new PiAcpAgent(asAgentConn(connOff), store)
+  await agentOff.initialize({ protocolVersion: 1, clientCapabilities: {} })
+  await agentOff.newSession({ cwd: testCwd, mcpServers: [] })
+  const procOff = procs[1]!
+  procOff.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'call_legacy_1',
+    toolName: ACP_PLAN_TOOL_NAME,
+    isError: false,
+    result: {
+      details: {
+        kind: 'acp_plan',
+        type: 'items',
+        planId: 'plan',
+        entries: [{ content: 'Step A', status: 'pending', priority: 'medium' }]
+      }
+    }
+  })
+  procOff.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'call_legacy_2',
+    toolName: ACP_PLAN_TOOL_NAME,
+    isError: false,
+    result: {
+      details: { kind: 'acp_plan', type: 'markdown', planId: 'plan', content: '## Markdown fallback' }
+    }
+  })
+  await tick()
+
+  assert.ok(!connOff.updates.some(u => u.update.sessionUpdate === 'plan_update'))
+  assert.ok(!connOff.updates.some(u => u.update.sessionUpdate === 'plan_removed'))
+  assert.deepEqual(
+    connOff.updates.filter(u => u.update.sessionUpdate === 'plan' || u.update.sessionUpdate === 'agent_message_chunk'),
+    [
+      {
+        sessionId: 's-plan',
+        update: {
+          sessionUpdate: 'plan',
           entries: [{ content: 'Step A', status: 'pending', priority: 'medium' }]
         }
-      }
-    })
-    procOff.emit({
-      type: 'tool_execution_end',
-      toolCallId: 'call_legacy_2',
-      toolName: ACP_PLAN_TOOL_NAME,
-      isError: false,
-      result: {
-        details: { kind: 'acp_plan', type: 'markdown', planId: 'plan', content: '## Markdown fallback' }
-      }
-    })
-    await tick()
-
-    assert.ok(!connOff.updates.some(u => u.update.sessionUpdate === 'plan_update'))
-    assert.ok(!connOff.updates.some(u => u.update.sessionUpdate === 'plan_removed'))
-    assert.deepEqual(
-      connOff.updates.filter(
-        u => u.update.sessionUpdate === 'plan' || u.update.sessionUpdate === 'agent_message_chunk'
-      ),
-      [
-        {
-          sessionId: 's-plan',
-          update: {
-            sessionUpdate: 'plan',
-            entries: [{ content: 'Step A', status: 'pending', priority: 'medium' }]
-          }
-        },
-        {
-          sessionId: 's-plan',
-          update: {
-            sessionUpdate: 'agent_message_chunk',
-            content: { type: 'text', text: '\n\n## Markdown fallback\n\n' }
-          }
+      },
+      {
+        sessionId: 's-plan',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '\n\n## Markdown fallback\n\n' }
         }
-      ]
-    )
-    agentOff.dispose()
-  } finally {
-    ;(PiRpcProcess as any).spawn = originalSpawn
-  }
+      }
+    ]
+  )
+  agentOff.dispose()
 })
 
 test('replaySessionHistory replays acp_plan results as plan updates without tool cards', async () => {
@@ -456,8 +446,7 @@ test('late-named acp_plan closes any pending card opened before toolName was kno
   }
 })
 
-test('ACP v2 live streaming delivers plan_update and plan_removed without splitting messageId or emitting tool cards', async () => {
-  const originalSpawn = PiRpcProcess.spawn
+test('ACP v2 live streaming delivers plan_update and plan_removed without splitting messageId or emitting tool cards', async t => {
   const sessionFile = join(testCwd, 's-v2-plan-live.jsonl')
   writeFileSync(sessionFile, `${JSON.stringify({ type: 'session', id: 's-v2-plan-live', cwd: testCwd })}\n`, 'utf8')
   const proc = new FakePiRpcProcess()
@@ -469,9 +458,9 @@ test('ACP v2 live streaming delivers plan_update and plan_removed without splitt
     model: { provider: 'test', id: 'model', reasoning: true },
     thinkingLevel: 'medium'
   }
-  ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = async () => proc
+  stubPiSpawn(t, async () => proc)
 
-  const { conn, updates, received } = connectV2()
+  const { conn, updates, received } = connectV2TestClient()
   try {
     await withTimeout(
       conn.agent.request(v2.methods.agent.initialize, {
@@ -587,12 +576,10 @@ test('ACP v2 live streaming delivers plan_update and plan_removed without splitt
     assert.equal(received('tool_call_update').length, 0, 'acp_plan must not emit any v2 tool_call_update card')
   } finally {
     conn.close()
-    ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = originalSpawn
   }
 })
 
-test('ACP v2 session/resume replays persisted acp_plan as plan_update before replay_complete without tool cards', async () => {
-  const originalSpawn = PiRpcProcess.spawn
+test('ACP v2 session/resume replays persisted acp_plan as plan_update before replay_complete without tool cards', async t => {
   const sessionFile = join(testCwd, 's-v2-plan-replay.jsonl')
   writeFileSync(sessionFile, `${JSON.stringify({ type: 'session', id: 's-v2-plan-replay', cwd: testCwd })}\n`, 'utf8')
   const proc = new FakePiRpcProcess()
@@ -643,19 +630,16 @@ test('ACP v2 session/resume replays persisted acp_plan as plan_update before rep
     ],
     leafId: 'e3'
   }
-  ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = async () => proc
+  stubPiSpawn(t, async () => proc)
 
-  const store = {
-    get: () => ({
-      sessionId: 's-v2-plan-replay',
-      cwd: testCwd,
-      sessionFile,
-      updatedAt: new Date().toISOString()
-    }),
-    upsert() {}
-  } as unknown as SessionStore
+  const store = new FakeSessionStore({
+    sessionId: 's-v2-plan-replay',
+    cwd: testCwd,
+    sessionFile,
+    updatedAt: new Date().toISOString()
+  })
 
-  const { conn, updates, received } = connectV2(store)
+  const { conn, updates, received } = connectV2TestClient({ store })
   try {
     await withTimeout(
       conn.agent.request(v2.methods.agent.initialize, {
@@ -702,7 +686,6 @@ test('ACP v2 session/resume replays persisted acp_plan as plan_update before rep
     })
   } finally {
     conn.close()
-    ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = originalSpawn
   }
 })
 
@@ -822,7 +805,7 @@ test('legacy v1 singleton checklist ownership works across turns live and during
   }
 })
 
-test('relative markdown path from acp-extension resolves against symlinked session cwd and forked replay cwd', async () => {
+test('relative markdown path from acp-extension resolves against symlinked session cwd and forked replay cwd', async t => {
   type PiApi = Parameters<typeof extension>[0]
   type RegisteredTool = Parameters<PiApi['registerTool']>[0]
   const tools = new Map<string, RegisteredTool>()
@@ -838,10 +821,10 @@ test('relative markdown path from acp-extension resolves against symlinked sessi
     }
   })
 
-  const linkParent = mkdtempSync(join(tmpdir(), 'pi-acp-plan-link-'))
+  const linkParent = createTempDir(t, 'pi-acp-plan-link-')
   const symlinkedCwd = join(linkParent, 'workspace-link')
   symlinkSync(testCwd, symlinkedCwd, process.platform === 'win32' ? 'junction' : 'dir')
-  const forkedCwd = mkdtempSync(join(tmpdir(), 'pi-acp-plan-fork-'))
+  const forkedCwd = createTempDir(t, 'pi-acp-plan-fork-')
 
   const proc = new FakePiRpcProcess()
   const conn = new FakeAgentSideConnection()
@@ -1139,9 +1122,11 @@ test('late toolcall_start for executing acp_plan does not wipe another tool buff
     })
     const streamedToolCalls = (
       session as unknown as {
-        streamedToolCalls: Map<number, { id: string; name: string | null; argumentsText: string }>
+        tools: {
+          streamedToolCalls: Map<number, { id: string; name: string | null; argumentsText: string }>
+        }
       }
-    ).streamedToolCalls
+    ).tools.streamedToolCalls
     assert.deepEqual(streamedToolCalls.get(0), {
       id: 'call_read_1',
       name: 'read',

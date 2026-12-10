@@ -3,9 +3,10 @@ import assert from 'node:assert/strict'
 import type { SessionNotification } from '@agentclientprotocol/sdk/unstable'
 import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { PiAcpAgent } from '../../src/acp/agent.js'
+import type { SessionManager } from '../../src/acp/session-manager.js'
 import { PiAcpSession } from '../../src/acp/session.js'
 type FileSlashCommand = { name: string; description: string; content: string; source: string }
-import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+import { FakeAgentSideConnection, FakePiRpcProcess, FakeSessionManager, asAgentConn, tick } from '../helpers/fakes.js'
 
 // `available_commands_update` is advertised after the request response. Only a
 // failed pi command *discovery* may select the legacy file-based fallback: a
@@ -23,16 +24,6 @@ const PI_COMMANDS = {
     { name: 'pi-only', description: 'from pi get_commands', source: 'prompt', location: 'project' },
     { name: 'skill:demo', description: 'a skill', source: 'skill', location: 'user' }
   ]
-}
-
-class FakeSessions {
-  constructor(private readonly session: PiAcpSession) {}
-  maybeGet(_id: string) {
-    return this.session
-  }
-  get(_id: string) {
-    return this.session
-  }
 }
 
 /** Gates the first delivery only, so queue bypass becomes observable as reordering. */
@@ -78,15 +69,13 @@ function advertiseWith(agent: PiAcpAgent, session: PiAcpSession): Promise<void> 
 function makeAgent(proc: FakePiRpcProcess, conn: GatedConnection) {
   const session = makeSession(conn, proc)
   const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions(session) as any
+  ;(agent as unknown as { sessions: SessionManager }).sessions = new FakeSessionManager(session).asSessionManager()
   return { agent, session, advertise: () => advertiseWith(agent, session) }
 }
 
 function piCommands(name: string) {
   return { commands: [{ name, description: name, source: 'prompt', location: 'project' }] }
 }
-
-const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 
 function commandUpdates(conn: FakeAgentSideConnection): string[][] {
   return conn.updates.flatMap(update => {
@@ -159,11 +148,8 @@ test('advertiseCommands: a stale session chain cannot deliver commands after its
   const freshSession = makeSession(conn, freshProc)
   const agent = new PiAcpAgent(asAgentConn(conn))
   // session/load replaces the session registered under one sessionId.
-  const sessions = { current: staleSession as PiAcpSession }
-  ;(agent as any).sessions = {
-    maybeGet: () => sessions.current,
-    get: () => sessions.current
-  } as any
+  const sessions = new FakeSessionManager(staleSession)
+  ;(agent as unknown as { sessions: SessionManager }).sessions = sessions.asSessionManager()
 
   let release!: () => void
   const gate = new Promise<void>(resolve => {
@@ -181,7 +167,7 @@ test('advertiseCommands: a stale session chain cannot deliver commands after its
   await tick()
 
   // The replacement is registered and advertises on its own (unblocked) chain.
-  sessions.current = freshSession
+  sessions.set(freshSession)
   await advertiseWith(agent, freshSession)
 
   release()

@@ -83,19 +83,19 @@ test(
     for (const action of ['close', 'delete'] as const) {
       const { sessionId, cwd, agent } = seedHarness(t, `admission-cleanup-${action}`)
       await agent.loadSession({ sessionId, cwd, mcpServers: [] })
-      const state = agent as unknown as Record<string, Map<string, unknown>>
-      for (const map of ['loadGenerations', 'loadArrivals', 'validLoadArrivals']) {
-        assert.ok(state[map]!.has(sessionId), `${map} is seeded by the load (${action})`)
+      const controls = (agent as unknown as { sessionControls: Map<string, Record<string, unknown>> }).sessionControls
+      const seeded = controls.get(sessionId)
+      assert.ok(seeded, `sessionControls is seeded by the load (${action})`)
+      for (const field of ['loadGeneration', 'loadArrival', 'validLoadArrival']) {
+        assert.ok(seeded[field] !== undefined, `${field} is seeded by the load (${action})`)
       }
 
       if (action === 'close') await agent.closeSession({ sessionId })
       else await agent.deleteSession({ sessionId })
 
       // The close/delete seeded the admission fence itself; nothing tracked
-      // remains once it fully settles, so every map drops the session.
-      for (const map of ['loadGenerations', 'loadArrivals', 'validLoadArrivals', 'closeAdmissionGenerations']) {
-        assert.ok(!state[map]!.has(sessionId), `${map} is dropped once the ${action} fully settles`)
-      }
+      // remains once it fully settles, so the session control entry is pruned.
+      assert.ok(!controls.has(sessionId), `sessionControls is dropped once the ${action} fully settles`)
     }
   }
 )
@@ -638,9 +638,9 @@ test(
     assert.equal(spawned.length, 0, 'no child is spawned behind the acknowledged close')
 
     // The retained counters are dropped once the span settles: nothing leaks.
-    const state = agent as unknown as Record<string, Map<string, unknown>>
+    const controls = (agent as unknown as { sessionControls: Map<string, Record<string, unknown>> }).sessionControls
     await tick()
-    assert.ok(!state.closeAdmissionGenerations!.has(sessionId), 'cleanup retries once the validation settles')
+    assert.ok(!controls.has(sessionId), 'cleanup retries once the validation settles')
   }
 )
 
