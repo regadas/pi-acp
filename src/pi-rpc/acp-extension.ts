@@ -1463,8 +1463,9 @@ export default function acpExtension(pi: Pi): void {
     label: 'Update ACP execution plan',
     description:
       'Display, update, or remove an execution plan in the ACP client UI. ' +
-      'Use type "items" with the full checklist of entries (each replaces the plan whole; empty entries removes it), ' +
-      'type "markdown" with full Markdown content and optional file path, or type "remove" to dismiss a plan. ' +
+      'Use proactively for non-trivial multi-step work (3+ steps) with type "items" (passing the full checklist each time, keeping one item in_progress and marking items completed as you finish; empty entries removes it), ' +
+      'or type "markdown" (with optional file path) when asked for a plan, and type "remove" to dismiss a plan. ' +
+      'Skip trivial 1-2 step requests, and defer to any other planning or todo tool the user or project instructs you to use. ' +
       'planId defaults to "plan"; use distinct IDs to maintain separate plans.',
     parameters: ACP_PLAN_TOOL_PARAMETERS,
     async execute(_id, params, _signal, _onUpdate, ctx) {
