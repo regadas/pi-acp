@@ -45,3 +45,20 @@ test('fileSnapshot: rejects NUL paths safely and preserves CRLF bytes verbatim',
   fs.writeFileSync(crlfPath, 'line1\r\nline2\r\n', 'utf8')
   assert.equal(fileSnapshot(crlfPath), 'line1\r\nline2\r\n')
 })
+
+test('fileSnapshot: rejects NUL and invalid UTF-8 bytes while preserving valid multibyte UTF-8', t => {
+  const root = fs.mkdtempSync(join(tmpdir(), 'pi-acp-snapshot-utf8-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  const nulPath = join(root, 'binary.bin')
+  fs.writeFileSync(nulPath, Buffer.from([0x61, 0x00, 0x62]))
+  assert.equal(fileSnapshot(nulPath), undefined)
+
+  const invalidUtf8Path = join(root, 'invalid.bin')
+  fs.writeFileSync(invalidUtf8Path, Buffer.from([0xff, 0x61, 0x0a]))
+  assert.equal(fileSnapshot(invalidUtf8Path), undefined)
+
+  const utf8Path = join(root, 'valid.txt')
+  fs.writeFileSync(utf8Path, '\uFEFFcafé 日本語 🚀\r\n', 'utf8')
+  assert.equal(fileSnapshot(utf8Path), '\uFEFFcafé 日本語 🚀\r\n')
+})

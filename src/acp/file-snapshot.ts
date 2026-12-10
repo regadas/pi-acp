@@ -35,7 +35,9 @@ export function fileSnapshot(path: string): string | null | undefined {
       current.ino !== after.ino
     )
       return undefined
-    return buffer.subarray(0, length).toString('utf8')
+    const slice = buffer.subarray(0, length)
+    if (slice.includes(0)) return undefined
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(slice)
   } catch (error) {
     return !found && (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined
   } finally {

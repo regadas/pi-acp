@@ -1064,12 +1064,13 @@ test('v2 edit tool updates translate the structured diff with a git patch', asyn
     assert.ok(content?.length, 'diff content preserved')
     const diff = content![0] as {
       type: string
-      changes: Array<{ operation: string; path: string }>
+      changes: Array<{ operation: string; path: string; fileType?: string }>
       patch?: { format: string; text: string }
     }
     assert.equal(diff.type, 'diff')
-    assert.deepEqual(diff.changes, [{ operation: 'modify', path: editedFile }])
+    assert.deepEqual(diff.changes, [{ operation: 'modify', path: editedFile, fileType: 'text' }])
     assert.equal(diff.patch?.format, 'git_patch')
+    assert.match(diff.patch?.text ?? '', /^diff --git /m)
     assert.match(diff.patch?.text ?? '', /-old line/)
     assert.match(diff.patch?.text ?? '', /\+new line/)
     // The translated content is valid per the installed v2 schema guard.
