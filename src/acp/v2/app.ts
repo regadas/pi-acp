@@ -68,19 +68,11 @@ export function createPiAcpV2AgentApp(opts?: {
    */
   const closingCounts = new Map<string, number>()
   /**
-   * Close/delete generation per session, bumped when one starts and never
-   * cleared: a prompt validating a stored-but-not-live session snapshots it
-   * before its await, so a close completing during that window fails the
-   * prompt closed instead of restoring behind the acknowledged close.
+   * Active stored-prompt validation awaits per session. Only populated while a
+   * stored-but-not-live prompt awaits `hasStoredSession`, so close/delete and
+   * cancel can flag in-flight validations without retaining per-session maps.
    */
-  const closeGenerations = new Map<string, number>()
-  /**
-   * Cancel generation per session, bumped by every session/cancel: a prompt
-   * validating a stored-but-not-live session snapshots it before its await,
-   * so a cancel landing in that window — with no turn to reach yet — still
-   * reaches that prompt: its turn is admitted and immediately cancelled.
-   */
-  const cancelGenerations = new Map<string, number>()
+  const validationObservers = new Map<string, Set<{ closed: boolean; cancelled: boolean }>>()
 
   const getConnection = (): V2ClientConnection => {
     if (!conn) throw RequestError.internalError({}, 'pi-acp agent is not connected')
@@ -103,8 +95,13 @@ export function createPiAcpV2AgentApp(opts?: {
     fn: (agent: PiAcpAgent) => Promise<unknown>
   ): Promise<Record<string, never>> => {
     const agent = lifecycle.getInitializedAgent()
+    const activeConn = conn
     closingCounts.set(sessionId, (closingCounts.get(sessionId) ?? 0) + 1)
-    closeGenerations.set(sessionId, (closeGenerations.get(sessionId) ?? 0) + 1)
+    const observers = validationObservers.get(sessionId)
+    if (observers) {
+      for (const observer of observers) observer.closed = true
+      validationObservers.delete(sessionId)
+    }
     try {
       await fn(agent)
       // Every prompt's wrapper finalization — its turn settled and its final
@@ -112,8 +109,24 @@ export function createPiAcpV2AgentApp(opts?: {
       await Promise.all(promptTails.get(sessionId) ?? [])
     } finally {
       const inFlight = (closingCounts.get(sessionId) ?? 1) - 1
-      if (inFlight === 0) closingCounts.delete(sessionId)
-      else closingCounts.set(sessionId, inFlight)
+      if (inFlight === 0) {
+        closingCounts.delete(sessionId)
+        const canEvict = () =>
+          conn === activeConn &&
+          (closingCounts.get(sessionId) ?? 0) === 0 &&
+          !agent.hasLiveSession(sessionId) &&
+          !agent.hasRetiringSession(sessionId)
+        const tryEvict = () => {
+          if (canEvict()) activeConn?.evictWhenQuiescent(sessionId, canEvict)
+        }
+        if (agent.hasRetiringSession(sessionId)) {
+          void agent.whenSessionRetired(sessionId).then(tryEvict)
+        } else {
+          tryEvict()
+        }
+      } else {
+        closingCounts.set(sessionId, inFlight)
+      }
     }
     return {}
   }
@@ -163,8 +176,7 @@ export function createPiAcpV2AgentApp(opts?: {
       promptCounts.clear()
       pendingFinals.clear()
       closingCounts.clear()
-      closeGenerations.clear()
-      cancelGenerations.clear()
+      validationObservers.clear()
       lifecycle.attach(agent, connection.signal, {
         onDetach: () => {
           conn = null
@@ -259,19 +271,27 @@ export function createPiAcpV2AgentApp(opts?: {
       // applied to the admitted turn (below) as an immediate cancellation.
       let cancelledWhileValidating = false
       if (!agent.hasLiveSession(sessionId)) {
-        // Stored-but-not-live: the validation await is a race window, so the
-        // close generation is snapshotted before it and re-checked after — a
-        // close/delete completing during the window owns the session and this
-        // prompt fails closed instead of restoring behind its acknowledgement.
-        const closeGeneration = closeGenerations.get(sessionId) ?? 0
-        const cancelGeneration = cancelGenerations.get(sessionId) ?? 0
-        if (!(await agent.hasStoredSession(sessionId))) {
-          throw RequestError.resourceNotFound(sessionId)
+        // Stored-but-not-live: register an observer across the validation await
+        // so a close/delete completing in that window fails this prompt closed
+        // and a cancel in that window cancels the admitted turn immediately.
+        const observer = { closed: false, cancelled: false }
+        const observers = validationObservers.get(sessionId) ?? new Set<{ closed: boolean; cancelled: boolean }>()
+        validationObservers.set(sessionId, observers)
+        observers.add(observer)
+        try {
+          if (!(await agent.hasStoredSession(sessionId))) {
+            throw RequestError.resourceNotFound(sessionId)
+          }
+        } finally {
+          observers.delete(observer)
+          if (validationObservers.get(sessionId) === observers && observers.size === 0) {
+            validationObservers.delete(sessionId)
+          }
         }
-        if ((closeGenerations.get(sessionId) ?? 0) !== closeGeneration) {
+        if (observer.closed) {
           throw RequestError.requestCancelled({}, `session closed while prompting: ${sessionId}`)
         }
-        cancelledWhileValidating = (cancelGenerations.get(sessionId) ?? 0) !== cancelGeneration
+        cancelledWhileValidating = observer.cancelled
       }
       const messageId = randomUUID()
       const wasIdle = (promptCounts.get(sessionId) ?? 0) === 0
@@ -331,8 +351,10 @@ export function createPiAcpV2AgentApp(opts?: {
       }
     })
     .onNotification(v2.methods.agent.session.cancel, ctx => {
-      const sessionId = ctx.params.sessionId
-      cancelGenerations.set(sessionId, (cancelGenerations.get(sessionId) ?? 0) + 1)
+      const observers = validationObservers.get(ctx.params.sessionId)
+      if (observers) {
+        for (const observer of observers) observer.cancelled = true
+      }
       return lifecycle.getInitializedAgent().cancel(ctx.params)
     })
     .onNotification(v2.methods.agent.mcp.message, mcpCaller.handleNotification)

@@ -1,4 +1,4 @@
-export type TranslatedAssistantBlock =
+type TranslatedAssistantBlock =
   | { kind: 'text'; text: string }
   | { kind: 'thinking'; text: string }
   | { kind: 'toolCall'; toolCallId: string; toolName: string; rawInput: unknown }

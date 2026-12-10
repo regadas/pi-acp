@@ -9,9 +9,8 @@ import type {
 } from '@agentclientprotocol/sdk/unstable'
 import type { AcpClient, AcpSessionNotification, AcpSessionUpdate } from './client.js'
 import { fileSnapshot } from './file-snapshot.js'
-import { isWireAbsolutePath } from './paths.js'
 import { sessionSourceSeq } from './replay-entry-id.js'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import {
   PiRpcProcess,
   PiRpcRequestTimeoutError,
@@ -23,26 +22,18 @@ import { ACP_LIFECYCLE_WIDGET, decodeLifecycleWidget, type PiAssistantMessageEve
 import type { ClientSystemPrompt } from '../pi-rpc/client-system-prompt.js'
 import type { ClientMcpServerSpec } from '../pi-rpc/client-mcp-servers.js'
 import { maybeAuthRequiredError } from './auth-required.js'
+import { SessionBashTracker } from './session-bash.js'
+import { SessionCompactionTracker } from './session-compaction.js'
 import { terminationError, toRequestError } from './session-errors.js'
-import {
-  bashCommand,
-  bashExitCode,
-  bashOrderedContent,
-  bashOutputDelta,
-  bashOutputSnapshot,
-  bashOutputUpdate,
-  bashResultText,
-  bashTerminalContent,
-  bashTerminalExitMeta,
-  bashTerminalInfoMeta,
-  bashTerminalOutputMeta,
-  encodeTerminalOutputBase64,
-  isBashTool,
-  type BashOutputSnapshot
-} from './translate/bash.js'
+import { isBashTool } from './translate/bash.js'
 import { translateCustomMessageContent, type TranslatedUserBlock } from './translate/pi-messages.js'
-import { toolResultImageBlocks, toolResultToolCallContent } from './translate/pi-tools.js'
-import { ACP_PLAN_TOOL_NAME, acpPlanUpdateFromDetails } from './translate/plans.js'
+import { toolResultToolCallContent } from './translate/pi-tools.js'
+import {
+  ACP_PLAN_TOOL_NAME,
+  parseAcpPlanDetails,
+  toAcpPlanSessionUpdate,
+  type AcpPlanDetails
+} from './translate/plans.js'
 import {
   collectSubagentChildren,
   decodeSubagentSnapshotWidget,
@@ -77,8 +68,6 @@ import {
 } from './translate/usage.js'
 import {
   compactPlainTitle,
-  extractCompactionSummary,
-  formatManualCompactionLegacyText,
   sanitizeErrorDetail,
   sanitizeNoticeText,
   sanitizeNoticeTitle,
@@ -87,7 +76,7 @@ import {
 
 export type StopReason = 'end_turn' | 'cancelled' | 'max_tokens'
 
-export type TurnReleaseContext = {
+type TurnReleaseContext = {
   cancelled: boolean
   ownedUsage?: Usage
 }
@@ -96,14 +85,6 @@ export type ExplicitTitleSnapshot = {
   generation: number
   previousUserNamed: boolean
   previousTitle: string | null
-}
-
-type CompactionCard = {
-  id: string
-  reason: string
-  settled: boolean
-  endingQueued: boolean
-  terminalizedByTeardown: boolean
 }
 
 type PendingTurn = {
@@ -244,31 +225,6 @@ const PI_TURN_BOUND_EVENT_TYPES = new Set([
 // finite for adapter commands that require exclusive access. Ordinary input
 // uses withdrawable staged admission instead of a run-duration deadline.
 const DEFERRED_ADMISSION_TIMEOUT_MS = 10 * 60_000
-// Every generic-client flush resends the whole current (pi-capped) window, so
-// in_progress updates coalesce until this much new output has arrived.
-const GENERIC_BASH_COALESCE_BYTES = 64 * 1024
-
-/**
- * Byte size the text occupies once JSON-escaped in the emitted payload:
- * backslashes and double quotes double, control chars expand to their escape
- * width. An approximation of the rendered payload, not exact parity — fence
- * overhead, surrogate escapes and image bytes are excluded.
- */
-function escapedTextByteLength(text: string): number {
-  let bytes = 0
-  for (const char of text) {
-    const code = char.charCodeAt(0)
-    bytes +=
-      code === 0x22 || code === 0x5c
-        ? 2
-        : code < 0x20
-          ? code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d
-            ? 2
-            : 6
-          : Buffer.byteLength(char)
-  }
-  return bytes
-}
 const EXTENSION_UI_RAW_INPUT_KEYS = ['title', 'message', 'options', 'placeholder', 'prefill'] as const
 const CHOICE_OPTION_PREFIX = 'choice-'
 
@@ -304,6 +260,29 @@ function customMessageIdentity(message: unknown, blocks: TranslatedUserBlock[]):
 }
 
 let nextSessionSourceSeq = 0
+
+export type LegacyChecklistPlanDetails = Exclude<AcpPlanDetails, { type: 'markdown' }>
+
+type HeldLegacyPlanOperation = {
+  toolCallId: string
+  details: LegacyChecklistPlanDetails
+  serialized: string
+  consumed: boolean
+}
+
+type LegacyPlanLoadHoldState = {
+  operations: HeldLegacyPlanOperation[]
+}
+
+export type LegacyPlanLoadHold = {
+  currentLength(): number
+  consumeOneBefore(boundary: number, toolCallId: string, details: LegacyChecklistPlanDetails): boolean
+  releaseAndDrain(
+    replayedActiveLegacyPlanId: string | null,
+    emit: (update: AcpSessionUpdate) => Promise<void>
+  ): Promise<void>[]
+  release(): void
+}
 
 export class PiAcpSession {
   readonly sourceSeq = ++nextSessionSourceSeq
@@ -346,11 +325,6 @@ export class PiAcpSession {
   private readonly conn: AcpClient
   private readonly supportsElicitationForm: boolean
   private readonly pendingUiRequests = new Map<string, PendingUiRequest>()
-  // Fabricated terminal references and terminal_* metadata are a negotiated
-  // extension; never expose them to a client that did not opt in.
-  private readonly supportsTerminalOutputMeta: boolean
-  // ACP v2 native display-only terminals (`terminal_update` / `terminal_output_chunk`).
-  private readonly supportsDisplayTerminals: boolean
   // The unstable `subagents` client capability gates every subagent_update /
   // session_message emission for pi-subagents child sessions.
   private readonly supportsSubagentUpdates: boolean
@@ -358,20 +332,12 @@ export class PiAcpSession {
   private readonly supportsPlanOperations: boolean
   // Plan ID currently occupying the legacy v1 singleton `plan` checklist slot.
   private activeLegacyPlanId: string | null = null
-  private legacyPlanEpoch = 0
-  // Negotiated v1 `clientCapabilities.session.compaction`, `.notices`, and `.configOptions.boolean`.
-  private readonly supportsCompactionUpdates: boolean
+  private legacyPlanLoadHold: LegacyPlanLoadHoldState | null = null
+  // Negotiated v1 `clientCapabilities.session.notices` and `.configOptions.boolean`.
   private readonly supportsNotices: boolean
   private readonly supportsBooleanConfigOptions: boolean
-  private activeCompaction: CompactionCard | null = null
-  private manualCompactionEpoch = 0
-  private activeManualCompaction: {
-    epoch: number
-    customInstructions?: string
-    presented: boolean
-    card: CompactionCard | null
-  } | null = null
-  private suppressTrailingManualCompactionEnd = false
+  private readonly compaction: SessionCompactionTracker
+  private readonly bash: SessionBashTracker
   // Auth methods the owning agent advertised at initialize; auth-required
   // errors raised from this session must advertise exactly these.
   private readonly authMethods: AuthMethod[]
@@ -441,27 +407,14 @@ export class PiAcpSession {
   private deferredCommandAdmission: DeferredCommandAdmission | null = null
   private deferredCommandAdmissionTimer: NodeJS.Timeout | null = null
   private readonly deferredAdmissionTimeoutMs: number
-  private readonly genericBashCoalesceBytes: number
 
   // For ACP diff support: capture file contents before edit/write mutations,
   // then emit ToolCallContent {type:"diff"}. Compatible structured edit/write
   // events may need to be implemented in pi in the future.
   private fileSnapshots = new Map<string, { path: string; oldText: string | null }>()
   private fileMutationToolCallIds = new Set<string>()
-  private bashToolCallIds = new Set<string>()
   private subagentToolCallIds = new Set<string>()
   private planToolCallIds = new Set<string>()
-  private bashOutputSnapshots = new Map<string, BashOutputSnapshot>()
-  private v2TerminalCommands = new Map<string, string | undefined>()
-  // Last emitted in_progress measure per generic bash tool call, with its kind:
-  // native totalBytes and escape-aware raw-text bytes are never compared, so
-  // a kind change always flushes.
-  private genericBashEmittedMeasure = new Map<string, { native: boolean; bytes: number }>()
-  // Latest content-bearing snapshot per generic bash tool call, retained
-  // unrendered so a synthetic terminal failure can still show output that
-  // coalescing suppressed without formatting every suppressed snapshot; an
-  // empty update never erases the retained one.
-  private genericBashSnapshots = new Map<string, unknown>()
 
   // pi-subagents children observed for the pending turn (id -> last emitted
   // running state). Nulled when the turn settles.
@@ -520,16 +473,27 @@ export class PiAcpSession {
     this.proc = opts.proc
     this.conn = opts.conn
     this.supportsElicitationForm = opts.supportsElicitationForm ?? false
-    this.supportsTerminalOutputMeta = opts.supportsTerminalOutputMeta ?? false
-    this.supportsDisplayTerminals = opts.supportsDisplayTerminals ?? false
     this.supportsSubagentUpdates = opts.supportsSubagentUpdates ?? false
     this.supportsPlanOperations = opts.supportsPlanOperations ?? false
-    this.supportsCompactionUpdates = opts.supportsCompactionUpdates ?? false
     this.supportsNotices = opts.supportsNotices ?? false
     this.supportsBooleanConfigOptions = opts.supportsBooleanConfigOptions ?? false
     this.authMethods = opts.authMethods ?? []
     this.deferredAdmissionTimeoutMs = opts.deferredAdmissionTimeoutMs ?? DEFERRED_ADMISSION_TIMEOUT_MS
-    this.genericBashCoalesceBytes = opts.genericBashCoalesceBytes ?? GENERIC_BASH_COALESCE_BYTES
+    this.compaction = new SessionCompactionTracker({
+      sessionId: this.sessionId,
+      supportsCompactionUpdates: opts.supportsCompactionUpdates ?? false,
+      emit: update => this.emit(update),
+      enqueueUpdate: (update, isStale) => this.enqueueUpdate(update, isStale)
+    })
+    this.bash = new SessionBashTracker({
+      cwd: this.cwd,
+      supportsTerminalOutputMeta: opts.supportsTerminalOutputMeta ?? false,
+      supportsDisplayTerminals: opts.supportsDisplayTerminals ?? false,
+      genericBashCoalesceBytes: opts.genericBashCoalesceBytes,
+      emit: update => this.emit(update),
+      emitToolCallInitial: params => this.emitToolCallInitial(params),
+      emitToolCallDelta: (toolCallId, patch) => this.emitToolCallDelta(toolCallId, patch)
+    })
 
     this.unsubscribe = this.proc.onEvent(ev => this.handlePiEvent(ev))
     // Intentionally never unsubscribed: onTermination fires at most once and
@@ -575,7 +539,7 @@ export class PiAcpSession {
       this.disposalExpected ||
       Boolean(turn && (this.cancelRequested || turn.cancelled)) ||
       this.isCommandCancelled(this.activeCommand)
-    this.terminalizeCompaction(
+    this.compaction.terminalizeCompaction(
       cancelledTeardown ? 'cancelled' : 'failed',
       cancelledTeardown ? undefined : terminationError(termination).message
     )
@@ -602,7 +566,7 @@ export class PiAcpSession {
    */
   private handleChannelUnusable(): void {
     const turn = this.pendingTurn
-    this.terminalizeCompaction('failed', 'pi process channel became unusable')
+    this.compaction.terminalizeCompaction('failed', 'pi process channel became unusable')
     this.dispose({ expected: false })
     if (turn && !turn.completionStarted) {
       this.failTurn(
@@ -777,13 +741,54 @@ export class PiAcpSession {
     return usage
   }
 
-  currentLegacyPlanEpoch(): number {
-    return this.legacyPlanEpoch
-  }
-
-  seedActiveLegacyPlanId(planId: string | null, expectedEpoch: number): void {
-    if (this.legacyPlanEpoch === expectedEpoch) {
-      this.activeLegacyPlanId = planId
+  beginLegacyPlanLoadHold(): LegacyPlanLoadHold {
+    const hold: LegacyPlanLoadHoldState = { operations: [] }
+    this.legacyPlanLoadHold = hold
+    return {
+      currentLength: () => hold.operations.length,
+      consumeOneBefore: (boundary, toolCallId, details) => {
+        const serialized = JSON.stringify(details)
+        const limit = Math.min(boundary, hold.operations.length)
+        let fallbackIndex = -1
+        for (let i = 0; i < limit; i++) {
+          const op = hold.operations[i]!
+          if (op.consumed || op.toolCallId !== toolCallId) continue
+          if (op.serialized === serialized) {
+            op.consumed = true
+            return true
+          }
+          if (fallbackIndex === -1) fallbackIndex = i
+        }
+        if (fallbackIndex !== -1) {
+          hold.operations[fallbackIndex]!.consumed = true
+          return true
+        }
+        return false
+      },
+      releaseAndDrain: (replayedActiveLegacyPlanId, emit) => {
+        if (this.legacyPlanLoadHold !== hold) return []
+        this.legacyPlanLoadHold = null
+        this.activeLegacyPlanId = replayedActiveLegacyPlanId
+        const deliveries: Promise<void>[] = []
+        for (const op of hold.operations) {
+          if (op.consumed) continue
+          const planResult = toAcpPlanSessionUpdate(op.details, {
+            cwd: this.cwd,
+            supportsPlanOperations: this.supportsPlanOperations,
+            activeLegacyPlanId: this.activeLegacyPlanId
+          })
+          this.activeLegacyPlanId = planResult.nextActiveLegacyPlanId
+          if (planResult.update) {
+            deliveries.push(emit(planResult.update))
+          }
+        }
+        return deliveries
+      },
+      release: () => {
+        if (this.legacyPlanLoadHold === hold) {
+          this.legacyPlanLoadHold = null
+        }
+      }
     }
   }
 
@@ -1245,7 +1250,7 @@ export class PiAcpSession {
     const activeCommand = this.activeCommand
     if (activeCommand) {
       activeCommand.cancelled = true
-      if (this.activeManualCompaction) this.terminalizeCompaction('cancelled')
+      if (this.compaction.hasActiveManualCompaction()) this.compaction.terminalizeCompaction('cancelled')
 
       // A command still waiting for an autonomous run to settle never reached
       // pi: settle it locally instead of leaving it parked on its timeout.
@@ -1377,7 +1382,7 @@ export class PiAcpSession {
     // pending RPC; marking it here keeps that invariant local to the session
     // instead of depending on agent-level cancellation tracking.
     if (this.activeCommand) this.activeCommand.cancelled = true
-    this.terminalizeCompaction('cancelled')
+    this.compaction.terminalizeCompaction('cancelled')
 
     // Drop any held dispatch or parked command admission before the first
     // await so their admission timeouts cannot race shutdown settlement.
@@ -1436,9 +1441,15 @@ export class PiAcpSession {
    * It is opt-in per call so ordinary updates -- including final ones during
    * teardown -- are never suppressed.
    */
-  private enqueueUpdate(update: AcpSessionUpdate, isStale?: () => boolean, onDelivered?: () => void): Promise<void> {
+  private enqueueUpdate(
+    updateOrBuilder: AcpSessionUpdate | (() => AcpSessionUpdate | null),
+    isStale?: () => boolean,
+    onDelivered?: () => void
+  ): Promise<void> {
     const delivery = this.lastEmit.then(async () => {
       if (isStale?.()) return
+      const update = typeof updateOrBuilder === 'function' ? updateOrBuilder() : updateOrBuilder
+      if (!update) return
       if (
         (update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') &&
         update.content.type === 'text' &&
@@ -1584,312 +1595,23 @@ export class PiAcpSession {
   }
 
   beginManualCompaction(customInstructions?: string): number {
-    this.suppressTrailingManualCompactionEnd = false
-    const epoch = ++this.manualCompactionEpoch
-    this.activeManualCompaction = {
-      epoch,
-      customInstructions,
-      presented: false,
-      card: null
-    }
-    return epoch
+    return this.compaction.beginManualCompaction(customInstructions)
   }
 
   private isCommandCancelled(command: ActiveCommand | null): boolean {
     return Boolean(command && command.cancelled && !this.commandTerminalFailure(command))
   }
 
-  private newCompactionCard(reason: string): CompactionCard {
-    return {
-      id: `compaction-${randomUUID()}`,
-      reason,
-      settled: false,
-      endingQueued: false,
-      terminalizedByTeardown: false
-    }
-  }
-
-  private enqueueCompactionTerminal(opts: {
-    card: CompactionCard
-    status: 'completed' | 'failed' | 'cancelled'
-    error?: string
-    fromTeardown?: boolean
-    isCancelled?: () => boolean
-    getFailureError?: () => string | undefined
-  }): Promise<void> {
-    opts.card.endingQueued = true
-    if (opts.fromTeardown) opts.card.terminalizedByTeardown = true
-    if (!this.supportsCompactionUpdates) {
-      opts.card.settled = true
-      if (!opts.fromTeardown && this.activeCompaction === opts.card) this.activeCompaction = null
-      return Promise.resolve()
-    }
-    const delivery = this.lastEmit.then(async () => {
-      if (opts.card.settled) return
-      const cancelled = Boolean(opts.isCancelled?.())
-      const failureError = !cancelled ? opts.getFailureError?.() : undefined
-      const finalStatus = cancelled ? 'cancelled' : failureError ? 'failed' : opts.status
-      const rawError = failureError ?? opts.error
-      const sanitizedError = finalStatus === 'failed' && rawError ? sanitizeErrorDetail(rawError) : undefined
-      opts.card.settled = true
-      if (finalStatus === 'cancelled' || opts.fromTeardown || Boolean(failureError)) {
-        opts.card.terminalizedByTeardown = true
-      } else if (this.activeCompaction === opts.card) {
-        this.activeCompaction = null
-      }
-      await this.conn.sessionUpdate({
-        sessionId: this.sessionId,
-        update: this.tagSourceSeq({
-          sessionUpdate: 'compaction_update',
-          compactionId: opts.card.id,
-          status: finalStatus,
-          ...(sanitizedError ? { error: sanitizedError } : {})
-        })
-      })
-    })
-    this.lastEmit = delivery.catch(() => {})
-    return delivery
-  }
-
-  async finishManualCompaction(
+  finishManualCompaction(
     epoch: number,
     outcome: { ok: true; result: unknown } | { ok: false; error: unknown },
     ctx: CommandContext
   ): Promise<void> {
-    const manual = this.activeManualCompaction
-    if (!manual || manual.epoch !== epoch) return
-    this.activeManualCompaction = null
-
     const commandAtFinish = this.activeCommand
-    const isCancelled = () =>
-      this.isClosing() || (commandAtFinish ? this.isCommandCancelled(commandAtFinish) : ctx.cancelled())
-    const isFailedTerminal = () => Boolean(commandAtFinish && this.commandTerminalFailure(commandAtFinish))
-
-    if (isCancelled()) {
-      this.terminalizeCompaction('cancelled')
-      return
-    }
-    if (isFailedTerminal()) {
-      if (!outcome.ok) this.suppressTrailingManualCompactionEnd = true
-      return
-    }
-    if (manual.presented) return
-
-    const resolveManualCard = async (): Promise<CompactionCard | null> => {
-      let card =
-        manual.card ??
-        (this.activeCompaction && !this.activeCompaction.settled && !this.activeCompaction.endingQueued
-          ? this.activeCompaction
-          : null)
-      if (!card) {
-        card = this.newCompactionCard('manual')
-        this.activeCompaction = card
-        await ctx.sendSessionUpdate({
-          sessionId: this.sessionId,
-          update: {
-            sessionUpdate: 'compaction_update',
-            compactionId: card.id,
-            status: 'in_progress'
-          }
-        })
-        if (isCancelled()) {
-          this.terminalizeCompaction('cancelled')
-          return null
-        }
-        if (isFailedTerminal()) return null
-      }
-      return card
-    }
-
-    if (!outcome.ok) {
-      this.suppressTrailingManualCompactionEnd = true
-      const msg = outcome.error instanceof Error ? outcome.error.message : String(outcome.error)
-      if (this.supportsCompactionUpdates) {
-        const card = await resolveManualCard()
-        if (!card) return
-        await this.enqueueCompactionTerminal({
-          card,
-          status: 'failed',
-          error: msg,
-          isCancelled
-        })
-        return
-      }
-      this.terminalizeCompaction('failed', msg)
-      return
-    }
-
-    this.suppressTrailingManualCompactionEnd = true
-    if (this.supportsCompactionUpdates) {
-      const card = await resolveManualCard()
-      if (!card) return
-      const summary = extractCompactionSummary(outcome.result)
-      if (summary) {
-        await ctx.sendSessionUpdate({
-          sessionId: this.sessionId,
-          update: {
-            sessionUpdate: 'compaction_summary_chunk',
-            compactionId: card.id,
-            content: { type: 'text', text: summary }
-          }
-        })
-        if (isCancelled()) {
-          this.terminalizeCompaction('cancelled')
-          return
-        }
-        if (isFailedTerminal()) return
-      }
-      await this.enqueueCompactionTerminal({
-        card,
-        status: 'completed',
-        isCancelled,
-        getFailureError: () => (commandAtFinish ? this.commandTerminalFailure(commandAtFinish)?.message : undefined)
-      })
-      return
-    }
-
-    this.activeCompaction = null
-    await ctx.sendSessionUpdate({
-      sessionId: this.sessionId,
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: {
-          type: 'text',
-          text: formatManualCompactionLegacyText(manual.customInstructions, outcome.result)
-        }
-      }
-    })
-  }
-
-  private handleCompactionStart(ev: PiRpcEvent): void {
-    const reason = stringProp(ev, 'reason') ?? 'manual'
-    this.suppressTrailingManualCompactionEnd = false
-
-    if (
-      this.supportsCompactionUpdates &&
-      this.activeCompaction &&
-      !this.activeCompaction.settled &&
-      !this.activeCompaction.endingQueued
-    ) {
-      if (reason === 'overflow' && this.activeCompaction.reason === 'overflow') {
-        return
-      }
-      this.terminalizeCompaction('cancelled')
-    }
-
-    const card = this.newCompactionCard(reason)
-    this.activeCompaction = card
-    if (this.activeManualCompaction && !this.activeManualCompaction.presented) {
-      this.activeManualCompaction.card = card
-    }
-
-    if (this.supportsCompactionUpdates) {
-      this.emit({
-        sessionUpdate: 'compaction_update',
-        compactionId: card.id,
-        status: 'in_progress'
-      })
-      return
-    }
-
-    if (this.activeManualCompaction && !this.activeManualCompaction.presented) {
-      // Legacy manual /compact renders one concise completion block rather than
-      // duplicating progress + completion text.
-      return
-    }
-    const label =
-      reason === 'overflow'
-        ? 'Context overflow; compacting to recover...'
-        : reason === 'threshold'
-          ? 'Context nearing limit; compacting...'
-          : 'Compacting context...'
-    this.emit({
-      sessionUpdate: 'agent_message_chunk',
-      content: { type: 'text', text: label } satisfies ContentBlock
-    })
-  }
-
-  private handleCompactionEnd(ev: PiRpcEvent): void {
-    const reason = stringProp(ev, 'reason') ?? this.activeCompaction?.reason ?? 'manual'
-    if (this.suppressTrailingManualCompactionEnd && (reason === 'manual' || !ev.reason)) {
-      this.suppressTrailingManualCompactionEnd = false
-      if (this.activeCompaction?.settled || this.activeCompaction?.terminalizedByTeardown) {
-        this.activeCompaction = null
-      }
-      return
-    }
-    if (this.activeCompaction?.settled === true || this.activeCompaction?.terminalizedByTeardown === true) {
-      // Drop one late end belonging to an already-terminalized card (abort/exit),
-      // then clear the spent entry so a later standalone compaction_end works.
-      const matchesSettled = !ev.reason || ev.reason === this.activeCompaction.reason
-      this.activeCompaction = null
-      if (matchesSettled) return
-    }
-
-    const errorMessage = stringProp(ev, 'errorMessage')
-    const aborted = (ev as { aborted?: unknown }).aborted === true
-    const manual =
-      this.activeManualCompaction && !this.activeManualCompaction.presented ? this.activeManualCompaction : null
-    if (manual) manual.presented = true
-
-    if (this.supportsCompactionUpdates) {
-      let card =
-        this.activeCompaction && !this.activeCompaction.settled && !this.activeCompaction.endingQueued
-          ? this.activeCompaction
-          : null
-      if (!card) {
-        card = this.newCompactionCard(reason)
-        this.activeCompaction = card
-      }
-      const commandAtEvent = manual ? this.activeCommand : null
-      if (commandAtEvent && this.commandTerminalFailure(commandAtEvent)) return
-      const turnAtEvent = manual ? null : this.pendingTurn
-      const isCancelled = () =>
-        this.isClosing() || Boolean(turnAtEvent?.cancelled) || this.isCommandCancelled(commandAtEvent)
-      const summary = !errorMessage && !aborted ? extractCompactionSummary(ev.result) : null
-      if (summary) {
-        void this.enqueueUpdate(
-          {
-            sessionUpdate: 'compaction_summary_chunk',
-            compactionId: card.id,
-            content: { type: 'text', text: summary }
-          },
-          () => isCancelled() || Boolean(commandAtEvent && this.commandTerminalFailure(commandAtEvent))
-        )
-      }
-      const status = errorMessage ? 'failed' : aborted ? 'cancelled' : 'completed'
-      void this.enqueueCompactionTerminal({
-        card,
-        status,
-        error: errorMessage ?? undefined,
-        isCancelled,
-        getFailureError: () => (commandAtEvent ? this.commandTerminalFailure(commandAtEvent)?.message : undefined)
-      })
-      return
-    }
-
-    this.activeCompaction = null
-    const text = errorMessage
-      ? `Compaction failed: ${errorMessage}`
-      : aborted
-        ? 'Compaction aborted.'
-        : manual
-          ? formatManualCompactionLegacyText(manual.customInstructions, ev.result)
-          : 'Compaction finished; context was summarized to continue the session.'
-    this.emit({
-      sessionUpdate: 'agent_message_chunk',
-      content: { type: 'text', text } satisfies ContentBlock
-    })
-  }
-
-  private terminalizeCompaction(status: 'cancelled' | 'failed', error?: string): void {
-    const card = this.activeCompaction
-    if (!card || card.settled) return
-    void this.enqueueCompactionTerminal({
-      card,
-      status,
-      error,
-      fromTeardown: true
+    return this.compaction.finishManualCompaction(epoch, outcome, ctx, {
+      isCancelled: () =>
+        this.isClosing() || (commandAtFinish ? this.isCommandCancelled(commandAtFinish) : ctx.cancelled()),
+      getTerminalFailure: () => (commandAtFinish ? this.commandTerminalFailure(commandAtFinish) : null)
     })
   }
 
@@ -2054,232 +1776,10 @@ export class PiAcpSession {
     if (update) this.emit(update)
   }
 
-  private emitBashToolCall(params: {
-    sessionUpdate: 'tool_call' | 'tool_call_update'
-    toolCallId: string
-    toolName: string
-    args: unknown
-    status: 'pending' | 'in_progress'
-    locations?: ToolCallLocation[]
-    clearLocations?: boolean
-  }): void {
-    const firstTerminal = !this.bashToolCallIds.has(params.toolCallId)
-    this.bashToolCallIds.add(params.toolCallId)
-    const command = bashCommand(params.args)
-    const title = command ?? params.toolName
-
-    if (this.supportsDisplayTerminals) {
-      if (firstTerminal) {
-        this.v2TerminalCommands.set(params.toolCallId, command)
-        this.emit({
-          sessionUpdate: 'terminal_update',
-          terminalId: params.toolCallId,
-          ...(command ? { command } : {}),
-          ...(isWireAbsolutePath(this.cwd) ? { cwd: this.cwd } : {})
-        })
-      } else if (command !== undefined && this.v2TerminalCommands.get(params.toolCallId) !== command) {
-        this.v2TerminalCommands.set(params.toolCallId, command)
-        this.emit({
-          sessionUpdate: 'terminal_update',
-          terminalId: params.toolCallId,
-          command
-        })
-      }
-      if (params.sessionUpdate === 'tool_call') {
-        this.emitToolCallInitial({
-          toolCallId: params.toolCallId,
-          name: params.toolName,
-          title,
-          kind: 'execute',
-          status: params.status,
-          locations: params.locations,
-          ...(firstTerminal ? { content: bashTerminalContent(params.toolCallId) } : {})
-        })
-        return
-      }
-      this.emitToolCallDelta(params.toolCallId, {
-        title,
-        kind: 'execute',
-        status: params.status,
-        locations: params.locations,
-        clearLocations: params.clearLocations,
-        ...(firstTerminal ? { content: bashTerminalContent(params.toolCallId) } : {})
-      })
-      return
-    }
-
-    const includeTerminal = firstTerminal && this.supportsTerminalOutputMeta
-    if (params.sessionUpdate === 'tool_call') {
-      this.emitToolCallInitial({
-        toolCallId: params.toolCallId,
-        name: params.toolName,
-        title,
-        kind: 'execute',
-        status: params.status,
-        locations: params.locations,
-        ...(includeTerminal ? { content: bashTerminalContent(params.toolCallId) } : {}),
-        ...(includeTerminal ? { _meta: bashTerminalInfoMeta(params.toolCallId, this.cwd) } : {})
-      })
-      return
-    }
-    this.emitToolCallDelta(params.toolCallId, {
-      title,
-      kind: 'execute',
-      status: params.status,
-      locations: params.locations,
-      clearLocations: params.clearLocations,
-      ...(includeTerminal ? { content: bashTerminalContent(params.toolCallId) } : {}),
-      ...(includeTerminal ? { _meta: bashTerminalInfoMeta(params.toolCallId, this.cwd) } : {})
-    })
-  }
-
-  /**
-   * The in_progress generic-bash admission measure: the native cumulative
-   * totalBytes when the snapshot reports it, otherwise the JSON-escaped byte
-   * size of the raw result text. Pi caps snapshots at a rolling tail window,
-   * so text size alone plateaus while output keeps growing. Both bases are an
-   * approximation of the rendered payload (fence overhead, surrogate escapes
-   * and image bytes are excluded), so the threshold is a spam-control
-   * heuristic, not a byte-exact contract; image-bearing updates emit
-   * immediately because their rendered size cannot be cheaply measured.
-   * Everything is decided before any formatting, so a coalesced update is
-   * never rendered; empty text-only updates emit nothing and never move the
-   * measure. Returns the content to emit, or null when the update coalesces.
-   */
-  private coalescedGenericBashUpdate(
-    toolCallId: string,
-    result: unknown,
-    rawText: string,
-    imageBearing: boolean
-  ): ToolCallContent[] | null {
-    const coords = bashOutputSnapshot(result, rawText).coords
-    const last = this.genericBashEmittedMeasure.get(toolCallId)
-    let bytes: number
-    if (coords !== undefined) {
-      if (last?.native === true && !imageBearing && coords.totalBytes - last.bytes < this.genericBashCoalesceBytes) {
-        return null
-      }
-      bytes = coords.totalBytes
-    } else {
-      bytes = escapedTextByteLength(rawText)
-      if (!bytes && !imageBearing) return null
-      if (last?.native === false && !imageBearing && bytes - last.bytes < this.genericBashCoalesceBytes) return null
-    }
-    const content = bashOrderedContent(result)
-    if (!content.length) return null
-    this.genericBashEmittedMeasure.set(toolCallId, { native: coords !== undefined, bytes })
-    return content
-  }
-
-  private emitBashOutputUpdate(params: {
-    toolCallId: string
-    status: 'in_progress' | 'completed' | 'failed'
-    result: unknown
-    isError?: boolean
-  }): void {
-    if (this.supportsDisplayTerminals) {
-      const previous = this.bashOutputSnapshots.get(params.toolCallId)
-      const snapshot = bashOutputSnapshot(params.result)
-      const step = bashOutputUpdate(previous, snapshot)
-      this.bashOutputSnapshots.set(params.toolCallId, snapshot)
-
-      const isTerminal = params.status === 'completed' || params.status === 'failed'
-      const exitStatus = isTerminal ? { exitCode: bashExitCode(params.result, Boolean(params.isError)) } : undefined
-
-      if (step.kind === 'replace') {
-        this.emit({
-          sessionUpdate: 'terminal_update',
-          terminalId: params.toolCallId,
-          output: { data: encodeTerminalOutputBase64(step.data) },
-          ...(exitStatus ? { exitStatus } : {})
-        })
-      } else {
-        if (step.data) {
-          this.emit({
-            sessionUpdate: 'terminal_output_chunk',
-            terminalId: params.toolCallId,
-            data: encodeTerminalOutputBase64(step.data)
-          })
-        }
-        if (exitStatus) {
-          this.emit({
-            sessionUpdate: 'terminal_update',
-            terminalId: params.toolCallId,
-            exitStatus
-          })
-        }
-      }
-
-      const imageContent: ToolCallContent[] = toolResultImageBlocks(params.result).map(image => ({
-        type: 'content',
-        content: { type: 'image', data: image.data, mimeType: image.mimeType }
-      }))
-
-      this.emitToolCallDelta(params.toolCallId, {
-        status: params.status,
-        ...(imageContent.length ? { content: [...bashTerminalContent(params.toolCallId), ...imageContent] } : {})
-      })
-      return
-    }
-
-    if (!this.supportsTerminalOutputMeta) {
-      // Generic clients get the full accumulated output as ordered standard
-      // content — text fenced in place, images kept in source order — and
-      // tool_call_update content replaces earlier content, so the snapshot
-      // stays consistent while streaming. Terminal statuses always emit in
-      // full; only in_progress flushes are coalesced.
-      if (params.status === 'in_progress') {
-        const rawText = bashResultText(params.result)
-        // Image-bearing snapshots are content even with no text; the image
-        // recognition is shared with the terminal path (toolResultImageBlocks).
-        const imageBearing = toolResultImageBlocks(params.result).length > 0
-        if (rawText || imageBearing) this.genericBashSnapshots.set(params.toolCallId, params.result)
-        const content = this.coalescedGenericBashUpdate(params.toolCallId, params.result, rawText, imageBearing)
-        if (content) {
-          this.emitToolCallDelta(params.toolCallId, {
-            status: params.status,
-            content
-          })
-        }
-        return
-      }
-      const content = bashOrderedContent(params.result)
-      this.emitToolCallDelta(params.toolCallId, {
-        status: params.status,
-        ...(content.length ? { content } : {})
-      })
-      return
-    }
-
-    const previous = this.bashOutputSnapshots.get(params.toolCallId)
-    const snapshot = bashOutputSnapshot(params.result)
-    const delta = bashOutputDelta(previous, snapshot)
-    this.bashOutputSnapshots.set(params.toolCallId, snapshot)
-
-    // Binary image blocks cannot travel through text-only terminal output;
-    // they are preserved as standard image content beside the terminal ref.
-    const imageContent: ToolCallContent[] = toolResultImageBlocks(params.result).map(image => ({
-      type: 'content',
-      content: { type: 'image', data: image.data, mimeType: image.mimeType }
-    }))
-
-    const meta: Record<string, unknown> = {
-      ...(delta ? bashTerminalOutputMeta(params.toolCallId, delta) : {}),
-      ...(params.status === 'completed' || params.status === 'failed'
-        ? bashTerminalExitMeta(params.toolCallId, bashExitCode(params.result, Boolean(params.isError)))
-        : {})
-    }
-    this.emitToolCallDelta(params.toolCallId, {
-      status: params.status,
-      ...(imageContent.length ? { content: [...bashTerminalContent(params.toolCallId), ...imageContent] } : {}),
-      ...(Object.keys(meta).length ? { _meta: meta } : {})
-    })
-  }
-
   /**
    * The non-bash tool-card emission shared by every event path (bash uses
-   * {@link emitBashToolCall}): the first `tool_call` with name/title/kind for
-   * a new card, or the `tool_call_update` that refreshes an existing one.
+   * {@link SessionBashTracker.start}): the first `tool_call` with name/title/kind
+   * for a new card, or the `tool_call_update` that refreshes an existing one.
    * Unset fields are omitted so all paths produce one shape.
    */
   private emitToolCallStart(params: {
@@ -2323,8 +1823,8 @@ export class PiAcpSession {
     if (this.settledToolCallIds.has(toolCallId)) return false
     if (this.currentToolCalls.has(toolCallId)) {
       this.currentToolCalls.set(toolCallId, 'in_progress')
-      if (isBashTool(toolName) && !this.bashToolCallIds.has(toolCallId)) {
-        this.emitBashToolCall({
+      if (isBashTool(toolName) && !this.bash.has(toolCallId)) {
+        this.bash.start({
           sessionUpdate: 'tool_call_update',
           toolCallId,
           toolName,
@@ -2340,7 +1840,7 @@ export class PiAcpSession {
     const locations = toToolCallLocations(toolName, args, this.cwd)
 
     if (isBashTool(toolName)) {
-      this.emitBashToolCall({
+      this.bash.start({
         sessionUpdate: 'tool_call',
         toolCallId,
         toolName,
@@ -2373,49 +1873,27 @@ export class PiAcpSession {
     this.toolCallStates.delete(toolCallId)
     this.fileSnapshots.delete(toolCallId)
     this.fileMutationToolCallIds.delete(toolCallId)
-    this.bashToolCallIds.delete(toolCallId)
+    this.bash.delete(toolCallId)
     this.subagentToolCallIds.delete(toolCallId)
     this.planToolCallIds.delete(toolCallId)
-    this.bashOutputSnapshots.delete(toolCallId)
-    this.v2TerminalCommands.delete(toolCallId)
-    this.genericBashEmittedMeasure.delete(toolCallId)
-    this.genericBashSnapshots.delete(toolCallId)
   }
 
   private terminalizeToolCalls(): void {
     for (const toolCallId of this.currentToolCalls.keys()) {
-      // A generic bash card keeps the latest known output — some of it may
-      // only exist in a snapshot coalescing suppressed.
-      const snapshot = this.genericBashSnapshots.get(toolCallId)
-      const content = snapshot === undefined ? [] : bashOrderedContent(snapshot)
-      const isBash = this.bashToolCallIds.has(toolCallId)
-      if (isBash && this.supportsDisplayTerminals) {
-        this.emit({
-          sessionUpdate: 'terminal_update',
-          terminalId: toolCallId,
-          exitStatus: {}
-        })
+      if (this.bash.has(toolCallId)) {
+        this.bash.terminalize(toolCallId)
+      } else {
+        this.emitToolCallDelta(toolCallId, { status: 'failed' })
       }
-      this.emitToolCallDelta(toolCallId, {
-        status: 'failed',
-        ...(content.length ? { content } : {}),
-        ...(isBash && !this.supportsDisplayTerminals && this.supportsTerminalOutputMeta
-          ? { _meta: bashTerminalExitMeta(toolCallId, 1) }
-          : {})
-      })
       this.cleanupToolCall(toolCallId)
     }
     this.toolCallStates.clear()
     this.streamedToolCalls.clear()
     this.fileSnapshots.clear()
     this.fileMutationToolCallIds.clear()
-    this.bashToolCallIds.clear()
+    this.bash.clear()
     this.subagentToolCallIds.clear()
     this.planToolCallIds.clear()
-    this.bashOutputSnapshots.clear()
-    this.v2TerminalCommands.clear()
-    this.genericBashEmittedMeasure.clear()
-    this.genericBashSnapshots.clear()
   }
 
   private startTurn(t: QueuedPrompt): void {
@@ -2648,7 +2126,7 @@ export class PiAcpSession {
     turn.completionStarted = true
     if (turn.piRunOwned || !this.piBusyOutOfBand) {
       this.terminalizeToolCalls()
-      this.terminalizeCompaction(this.cancelRequested || turn.cancelled ? 'cancelled' : 'failed')
+      this.compaction.terminalizeCompaction(this.cancelRequested || turn.cancelled ? 'cancelled' : 'failed')
     }
     this.clearDeferredDispatch()
     this.settleSubagentChildren()
@@ -2685,7 +2163,7 @@ export class PiAcpSession {
     turn.completionStarted = true
     if (turn.piRunOwned || !this.piBusyOutOfBand) {
       this.terminalizeToolCalls()
-      this.terminalizeCompaction(
+      this.compaction.terminalizeCompaction(
         this.cancelRequested ? 'cancelled' : 'failed',
         this.cancelRequested ? undefined : err instanceof Error ? err.message : String(err)
       )
@@ -3000,6 +2478,16 @@ export class PiAcpSession {
           const bufferedBefore = this.streamedToolCalls.get(contentIndex)
           const explicitId =
             typeof whole?.id === 'string' && whole.id ? whole.id : typeof ame.id === 'string' && ame.id ? ame.id : ''
+          const explicitName =
+            typeof whole?.name === 'string' ? whole.name : typeof ame.toolName === 'string' ? ame.toolName : undefined
+          if (
+            explicitName === ACP_PLAN_TOOL_NAME &&
+            !explicitId &&
+            bufferedBefore &&
+            bufferedBefore.name !== ACP_PLAN_TOOL_NAME
+          ) {
+            break
+          }
           const toolCallId = explicitId || bufferedBefore?.id || ''
 
           if (toolCallId) {
@@ -3031,16 +2519,6 @@ export class PiAcpSession {
           const buffered = this.streamedToolCalls.get(contentIndex)
           const matchedBuffer = buffered && (!explicitId || buffered.id === explicitId) ? buffered : undefined
 
-          const explicitName =
-            typeof whole?.name === 'string' ? whole.name : typeof ame.toolName === 'string' ? ame.toolName : undefined
-          if (
-            explicitName === ACP_PLAN_TOOL_NAME &&
-            !explicitId &&
-            matchedBuffer &&
-            matchedBuffer.name !== ACP_PLAN_TOOL_NAME
-          ) {
-            break
-          }
           const name = explicitName ?? matchedBuffer?.name
           const toolName = String(whole?.name ?? ame.toolName ?? matchedBuffer?.name ?? 'tool')
 
@@ -3094,7 +2572,7 @@ export class PiAcpSession {
 
             if (isBashTool(toolName)) {
               if (!existingStatus) this.currentToolCalls.set(toolCallId, 'pending')
-              this.emitBashToolCall({
+              this.bash.start({
                 sessionUpdate: existingStatus ? 'tool_call_update' : 'tool_call',
                 toolCallId,
                 toolName,
@@ -3217,7 +2695,7 @@ export class PiAcpSession {
           const locations = toToolCallLocations(toolName, args, this.cwd)
           const existingStatus = this.currentToolCalls.get(toolCallId)
           this.currentToolCalls.set(toolCallId, 'in_progress')
-          this.emitBashToolCall({
+          this.bash.start({
             sessionUpdate: existingStatus ? 'tool_call_update' : 'tool_call',
             toolCallId,
             toolName,
@@ -3281,8 +2759,8 @@ export class PiAcpSession {
         if (!this.ensureToolCallStarted(toolCallId, stringProp(ev, 'toolName'), ev.args)) break
 
         const partial = ev.partialResult
-        if (this.bashToolCallIds.has(toolCallId)) {
-          this.emitBashOutputUpdate({ toolCallId, status: 'in_progress', result: partial })
+        if (this.bash.has(toolCallId)) {
+          this.bash.output({ toolCallId, status: 'in_progress', result: partial })
           break
         }
         if (this.subagentToolCallIds.has(toolCallId)) break
@@ -3320,23 +2798,27 @@ export class PiAcpSession {
           }
           this.cleanupToolCall(toolCallId)
           if (!alreadySettled && !ev.isError) {
-            const planResult = acpPlanUpdateFromDetails(
-              (ev.result as { details?: unknown } | null | undefined)?.details,
-              {
-                cwd: this.cwd,
-                supportsPlanOperations: this.supportsPlanOperations,
-                activeLegacyPlanId: this.activeLegacyPlanId
+            const parsed = parseAcpPlanDetails((ev.result as { details?: unknown } | null | undefined)?.details)
+            if (parsed) {
+              if (!this.supportsPlanOperations && parsed.type !== 'markdown' && this.legacyPlanLoadHold) {
+                this.legacyPlanLoadHold.operations.push({
+                  toolCallId,
+                  details: parsed,
+                  serialized: JSON.stringify(parsed),
+                  consumed: false
+                })
+              } else {
+                const planResult = toAcpPlanSessionUpdate(parsed, {
+                  cwd: this.cwd,
+                  supportsPlanOperations: this.supportsPlanOperations,
+                  activeLegacyPlanId: this.activeLegacyPlanId
+                })
+                if (!this.supportsPlanOperations && parsed.type !== 'markdown') {
+                  this.activeLegacyPlanId = planResult.nextActiveLegacyPlanId
+                }
+                if (planResult.update) this.emit(planResult.update)
               }
-            )
-            if (
-              !this.supportsPlanOperations &&
-              (planResult.nextActiveLegacyPlanId !== this.activeLegacyPlanId ||
-                planResult.update?.sessionUpdate === 'plan')
-            ) {
-              this.activeLegacyPlanId = planResult.nextActiveLegacyPlanId
-              this.legacyPlanEpoch++
             }
-            if (planResult.update) this.emit(planResult.update)
           }
           break
         }
@@ -3345,8 +2827,8 @@ export class PiAcpSession {
 
         const result = ev.result
         const isError = Boolean(ev.isError)
-        if (this.bashToolCallIds.has(toolCallId)) {
-          this.emitBashOutputUpdate({
+        if (this.bash.has(toolCallId)) {
+          this.bash.output({
             toolCallId,
             status: isError ? 'failed' : 'completed',
             result,
@@ -3609,12 +3091,23 @@ export class PiAcpSession {
       }
 
       case 'compaction_start': {
-        this.handleCompactionStart(ev)
+        this.compaction.handleCompactionStart(ev)
         break
       }
 
       case 'compaction_end': {
-        this.handleCompactionEnd(ev)
+        const commandAtEvent = this.activeCommand
+        const turnAtEvent = this.pendingTurn
+        this.compaction.handleCompactionEnd(ev, {
+          manual: {
+            isCancelled: () => this.isClosing() || this.isCommandCancelled(commandAtEvent),
+            getTerminalFailure: () => (commandAtEvent ? this.commandTerminalFailure(commandAtEvent) : null)
+          },
+          automatic: {
+            isCancelled: () => this.isClosing() || Boolean(turnAtEvent?.cancelled),
+            getTerminalFailure: () => null
+          }
+        })
         break
       }
 

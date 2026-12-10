@@ -1,11 +1,11 @@
 import { RequestError, type AvailableCommand, type PromptResponse } from '@agentclientprotocol/sdk/unstable'
 import { open } from 'node:fs/promises'
-import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { CommandContext, ExplicitTitleSnapshot, PiAcpSession } from './session.js'
 import { toRequestError } from './session-errors.js'
 import { normalizeExplicitTitle } from './session-title.js'
 import { piRecord } from '../pi-rpc/protocol.js'
+import { appendPathSegments, resolvePhysicalPath } from '../pi-rpc/raw-path.js'
 
 export function builtinAvailableCommands(): AvailableCommand[] {
   return [
@@ -70,7 +70,7 @@ async function hasExportableSessionFile(path: string): Promise<boolean> {
   }
 }
 
-export type PersistExplicitTitleResult = {
+type PersistExplicitTitleResult = {
   snapshot: ExplicitTitleSnapshot
   rollback?: () => Promise<void> | void
 }
@@ -270,12 +270,23 @@ export async function runBuiltinCommand(
       return { stopReason: 'end_turn' }
     }
 
-    const safeSessionId = session.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')
-    const outputPath = join(session.cwd, `pi-session-${safeSessionId}.html`)
-
-    // Cancellation landed during the pre-export probes: do not write an
-    // export file for a command that already settled as cancelled.
+    // Cancellation landed during the pre-export probes: do not probe the
+    // filesystem or write an export file for a cancelled command.
     if (ctx.cancelled()) return { stopReason: 'end_turn' }
+
+    const safeSessionId = session.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')
+    let exportDir = session.cwd
+    if (process.platform !== 'win32' && /(?:^|\/)\.\.(?:\/|$)/.test(session.cwd)) {
+      try {
+        exportDir = await resolvePhysicalPath(session.cwd)
+      } catch (e: unknown) {
+        if (ctx.cancelled()) return { stopReason: 'end_turn' }
+        await say(`Export failed: ${String(e instanceof Error ? e.message : e)}`)
+        return { stopReason: 'end_turn' }
+      }
+      if (ctx.cancelled()) return { stopReason: 'end_turn' }
+    }
+    const outputPath = appendPathSegments(exportDir, `pi-session-${safeSessionId}.html`)
 
     let resultPath: string
     try {
@@ -291,7 +302,17 @@ export async function runBuiltinCommand(
       return { stopReason: 'end_turn' }
     }
 
-    const uri = pathToFileURL(resultPath).href
+    let uriPath = resultPath
+    if (process.platform !== 'win32' && /(?:^|\/)\.\.(?:\/|$)/.test(resultPath)) {
+      try {
+        uriPath = await resolvePhysicalPath(resultPath)
+      } catch (e: unknown) {
+        await say(`Export failed: ${String(e instanceof Error ? e.message : e)}`)
+        return { stopReason: 'end_turn' }
+      }
+    }
+
+    const uri = pathToFileURL(uriPath).href
 
     // Emit a short prefix + a resource link. Many clients concatenate chunks into a single
     // assistant message, so this avoids the "link + duplicate plain text" look.

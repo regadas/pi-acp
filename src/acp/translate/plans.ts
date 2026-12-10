@@ -1,5 +1,6 @@
 import { posix, win32 } from 'node:path'
 import type { PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionUpdate } from '@agentclientprotocol/sdk/unstable'
+import { isPlainObject } from '../../pi-rpc/protocol.js'
 import { hasControlChar } from '../paths.js'
 
 export const ACP_PLAN_TOOL_NAME = 'acp_plan'
@@ -54,10 +55,6 @@ export const ACP_PLAN_TOOL_PARAMETERS = {
   required: ['type'],
   additionalProperties: false
 } as const
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-}
 
 function normalizePlanId(raw: unknown): string {
   if (raw === undefined || raw === null) return DEFAULT_PLAN_ID
@@ -114,7 +111,7 @@ function normalizeEntries(raw: unknown): PlanEntry[] {
   const entries: PlanEntry[] = []
   for (let i = 0; i < raw.length; i++) {
     const item = raw[i]
-    if (!isRecord(item)) throw new Error(`acp_plan entries[${i}] must be an object`)
+    if (!isPlainObject(item)) throw new Error(`acp_plan entries[${i}] must be an object`)
     if (typeof item.content !== 'string' || !item.content.trim()) {
       throw new Error(`acp_plan entries[${i}].content must be a non-empty string`)
     }
@@ -143,7 +140,7 @@ function parseAcpPlan(
   strictPath: boolean,
   platform: NodeJS.Platform
 ): AcpPlanDetails {
-  if (!isRecord(params)) throw new Error('acp_plan requires an object parameter')
+  if (!isPlainObject(params)) throw new Error('acp_plan requires an object parameter')
   const planId = normalizePlanId(params.planId)
   const type = params.type
 
@@ -198,7 +195,7 @@ export function formatAcpPlanSummary(details: AcpPlanDetails): string {
  * Returns `null` on malformed data so corrupt history never breaks a turn or load.
  */
 export function parseAcpPlanDetails(details: unknown): AcpPlanDetails | null {
-  if (!isRecord(details) || details.kind !== 'acp_plan') return null
+  if (!isPlainObject(details) || details.kind !== 'acp_plan') return null
   try {
     return parseAcpPlan(details, undefined, false, process.platform)
   } catch {
@@ -206,14 +203,14 @@ export function parseAcpPlanDetails(details: unknown): AcpPlanDetails | null {
   }
 }
 
-export type AcpPlanUpdateOptions = {
+type AcpPlanUpdateOptions = {
   cwd?: string
   supportsPlanOperations: boolean
   activeLegacyPlanId?: string | null
   platform?: NodeJS.Platform
 }
 
-export type AcpPlanUpdateResult = {
+type AcpPlanUpdateResult = {
   update: SessionUpdate | null
   nextActiveLegacyPlanId: string | null
 }

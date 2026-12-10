@@ -332,6 +332,14 @@ function renderPatch(
     return true
   }
 
+  const emit = (prefix: ' ' | '-' | '+', file: SplitFile, index: number): boolean => {
+    if (!pushLine(prefix + file.lines[index]!)) return false
+    if (index === file.lines.length - 1 && !file.trailingNewline) {
+      if (!pushLine(NO_NEWLINE_MARKER)) return false
+    }
+    return true
+  }
+
   for (const header of headers) {
     if (!pushLine(header)) return undefined
   }
@@ -371,34 +379,22 @@ function renderPatch(
     for (let i = groupStart; i <= groupEnd; i++) {
       const edit = edits[i]!
       while (oldCursor < edit.oldStart) {
-        if (!pushLine(' ' + oldFile.lines[oldCursor]!)) return undefined
-        if (oldCursor === oldFile.lines.length - 1 && !oldFile.trailingNewline) {
-          if (!pushLine(NO_NEWLINE_MARKER)) return undefined
-        }
+        if (!emit(' ', oldFile, oldCursor)) return undefined
         oldCursor++
         newCursor++
       }
       while (oldCursor < edit.oldEnd) {
-        if (!pushLine('-' + oldFile.lines[oldCursor]!)) return undefined
-        if (oldCursor === oldFile.lines.length - 1 && !oldFile.trailingNewline) {
-          if (!pushLine(NO_NEWLINE_MARKER)) return undefined
-        }
+        if (!emit('-', oldFile, oldCursor)) return undefined
         oldCursor++
       }
       while (newCursor < edit.newEnd) {
-        if (!pushLine('+' + newFile.lines[newCursor]!)) return undefined
-        if (newCursor === newFile.lines.length - 1 && !newFile.trailingNewline) {
-          if (!pushLine(NO_NEWLINE_MARKER)) return undefined
-        }
+        if (!emit('+', newFile, newCursor)) return undefined
         newCursor++
       }
     }
 
     while (oldCursor < hunkOldEnd) {
-      if (!pushLine(' ' + oldFile.lines[oldCursor]!)) return undefined
-      if (oldCursor === oldFile.lines.length - 1 && !oldFile.trailingNewline) {
-        if (!pushLine(NO_NEWLINE_MARKER)) return undefined
-      }
+      if (!emit(' ', oldFile, oldCursor)) return undefined
       oldCursor++
       newCursor++
     }

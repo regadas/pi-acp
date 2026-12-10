@@ -81,7 +81,9 @@ export class V2ClientConnection implements AcpClient {
   /** Sessions currently draining buffered live updates after a replay window. */
   private readonly flushingLiveUpdates = new Set<string>()
   private readonly activeLiveFlush = new Map<string, Promise<void>>()
+  private readonly inFlightDeliveries = new Map<string, number>()
   private readonly minLiveSourceSeq = new Map<string, number>()
+  private readonly pendingEvictions = new Map<string, () => boolean>()
   private readonly inFlightLiveResolvers = new Set<() => void>()
   private disposed = false
 
@@ -99,12 +101,51 @@ export class V2ClientConnection implements AcpClient {
     this.bufferedLiveUpdates.clear()
     this.flushingLiveUpdates.clear()
     this.activeLiveFlush.clear()
+    this.inFlightDeliveries.clear()
     this.minLiveSourceSeq.clear()
+    this.pendingEvictions.clear()
     this.replayDepth.clear()
     this.replayOwner.clear()
     this.replayContent.clear()
     this.currentReplayKey.clear()
     this.currentMessage.clear()
+  }
+
+  private isQuiescent(sessionId: string): boolean {
+    return (
+      (this.replayDepth.get(sessionId) ?? 0) === 0 &&
+      (this.inFlightDeliveries.get(sessionId) ?? 0) === 0 &&
+      !this.flushingLiveUpdates.has(sessionId) &&
+      !this.activeLiveFlush.has(sessionId) &&
+      (this.bufferedLiveUpdates.get(sessionId)?.length ?? 0) === 0
+    )
+  }
+
+  evictIfQuiescent(sessionId: string): boolean {
+    if (!this.isQuiescent(sessionId)) return false
+    this.pendingEvictions.delete(sessionId)
+    this.currentMessage.delete(sessionId)
+    this.minLiveSourceSeq.delete(sessionId)
+    return true
+  }
+
+  evictWhenQuiescent(sessionId: string, canEvict: () => boolean): boolean {
+    if (this.disposed || !canEvict()) {
+      this.pendingEvictions.delete(sessionId)
+      return false
+    }
+    if (this.evictIfQuiescent(sessionId)) return true
+    this.pendingEvictions.set(sessionId, canEvict)
+    return false
+  }
+
+  private retryPendingEviction(sessionId: string): void {
+    const canEvict = this.pendingEvictions.get(sessionId)
+    if (!canEvict || !this.isQuiescent(sessionId)) return
+    this.pendingEvictions.delete(sessionId)
+    if (this.disposed || !canEvict()) return
+    this.currentMessage.delete(sessionId)
+    this.minLiveSourceSeq.delete(sessionId)
   }
 
   private isStaleLiveSource(sessionId: string, update: AcpSessionUpdate): boolean {
@@ -136,15 +177,32 @@ export class V2ClientConnection implements AcpClient {
     else this.bufferedLiveUpdates.set(sessionId, [item])
   }
 
-  private async deliverLiveUpdate(sessionId: string, update: AcpSessionUpdate): Promise<void> {
-    const kind = chunkUpdateKind(update)
-    if (kind === null && !isTransparentUpdate(update)) {
-      this.currentMessage.delete(sessionId)
+  private async withInFlightDelivery(sessionId: string, run: () => Promise<void>): Promise<void> {
+    this.inFlightDeliveries.set(sessionId, (this.inFlightDeliveries.get(sessionId) ?? 0) + 1)
+    try {
+      await run()
+    } finally {
+      const remaining = (this.inFlightDeliveries.get(sessionId) ?? 1) - 1
+      if (remaining <= 0) {
+        this.inFlightDeliveries.delete(sessionId)
+        this.retryPendingEviction(sessionId)
+      } else {
+        this.inFlightDeliveries.set(sessionId, remaining)
+      }
     }
-    const messageId = kind !== null ? this.messageIdFor(sessionId, kind) : undefined
-    const translated = toV2SessionUpdate(update, messageId)
-    if (translated !== undefined)
-      await this.ctx.notify(v2.methods.client.session.update, { sessionId, update: translated })
+  }
+
+  private async deliverLiveUpdate(sessionId: string, update: AcpSessionUpdate): Promise<void> {
+    await this.withInFlightDelivery(sessionId, async () => {
+      const kind = chunkUpdateKind(update)
+      if (kind === null && !isTransparentUpdate(update)) {
+        this.currentMessage.delete(sessionId)
+      }
+      const messageId = kind !== null ? this.messageIdFor(sessionId, kind) : undefined
+      const translated = toV2SessionUpdate(update, messageId)
+      if (translated !== undefined)
+        await this.ctx.notify(v2.methods.client.session.update, { sessionId, update: translated })
+    })
   }
 
   private async notifySafely(sessionId: string, update: v2.SessionUpdate): Promise<void> {
@@ -163,32 +221,34 @@ export class V2ClientConnection implements AcpClient {
    * — fall back to the live grouping.
    */
   private async replayUpdate(sessionId: string, kind: ChunkKind | null, update: AcpSessionUpdate): Promise<void> {
-    const owner = this.replayOwner.get(sessionId)
-    const entryId =
-      kind !== null ? (update as AcpSessionUpdate & { [replayEntryId]?: string })[replayEntryId] : undefined
-    if (kind !== null && typeof entryId === 'string') {
-      const key = `${entryId} ${kind}`
-      if (this.currentReplayKey.get(sessionId) !== key) {
+    await this.withInFlightDelivery(sessionId, async () => {
+      const owner = this.replayOwner.get(sessionId)
+      const entryId =
+        kind !== null ? (update as AcpSessionUpdate & { [replayEntryId]?: string })[replayEntryId] : undefined
+      if (kind !== null && typeof entryId === 'string') {
+        const key = `${entryId} ${kind}`
+        if (this.currentReplayKey.get(sessionId) !== key) {
+          await this.flushReplayEntry(sessionId, owner?.token)
+          if (this.replayOwner.get(sessionId) !== owner) return
+          this.currentReplayKey.set(sessionId, key)
+        }
+        const entries = this.replayContent.get(sessionId) ?? new Map()
+        this.replayContent.set(sessionId, entries)
+        const entry = entries.get(key) ?? { entryId, kind, content: [] as v2.ContentBlock[] }
+        entry.content.push((toV2SessionUpdate(update, `replay:${entryId}`) as { content: v2.ContentBlock }).content)
+        entries.set(key, entry)
+        return
+      }
+      if (!isTransparentUpdate(update)) {
         await this.flushReplayEntry(sessionId, owner?.token)
         if (this.replayOwner.get(sessionId) !== owner) return
-        this.currentReplayKey.set(sessionId, key)
       }
-      const entries = this.replayContent.get(sessionId) ?? new Map()
-      this.replayContent.set(sessionId, entries)
-      const entry = entries.get(key) ?? { entryId, kind, content: [] as v2.ContentBlock[] }
-      entry.content.push((toV2SessionUpdate(update, `replay:${entryId}`) as { content: v2.ContentBlock }).content)
-      entries.set(key, entry)
-      return
-    }
-    if (!isTransparentUpdate(update)) {
-      await this.flushReplayEntry(sessionId, owner?.token)
-      if (this.replayOwner.get(sessionId) !== owner) return
-    }
-    const messageId = kind !== null ? this.messageIdFor(sessionId, kind) : undefined
-    const translated = toV2SessionUpdate(update, messageId)
-    if (translated !== undefined) {
-      await this.ctx.notify(v2.methods.client.session.update, { sessionId, update: translated })
-    }
+      const messageId = kind !== null ? this.messageIdFor(sessionId, kind) : undefined
+      const translated = toV2SessionUpdate(update, messageId)
+      if (translated !== undefined) {
+        await this.ctx.notify(v2.methods.client.session.update, { sessionId, update: translated })
+      }
+    })
   }
 
   /**
@@ -256,6 +316,7 @@ export class V2ClientConnection implements AcpClient {
       }
       if (!this.bufferedLiveUpdates.get(sessionId)?.length) {
         this.bufferedLiveUpdates.delete(sessionId)
+        this.retryPendingEviction(sessionId)
         return
       }
       const drain = (async () => {

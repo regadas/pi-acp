@@ -52,3 +52,22 @@ test('maybeAuthRequiredError: advertises exactly the negotiated auth methods', (
   assert.ok(error)
   assert.deepEqual((error!.data as any).authMethods, [])
 })
+
+test('maybeAuthRequiredError: handles plain structural error objects and thrown strings', () => {
+  const fromObject = maybeAuthRequiredError({ message: 'HTTP 401 Unauthorized' }, methods)
+  assert.ok(fromObject)
+  assert.equal(fromObject!.code, -32000)
+  assert.match(fromObject!.message, /HTTP 401 Unauthorized/)
+  assert.deepEqual((fromObject!.data as any).authMethods, methods)
+
+  const fromString = maybeAuthRequiredError('No API key configured', methods)
+  assert.ok(fromString)
+  assert.equal(fromString!.code, -32000)
+  assert.match(fromString!.message, /No API key configured/)
+  assert.deepEqual((fromString!.data as any).authMethods, methods)
+
+  assert.equal(maybeAuthRequiredError({ message: 'EACCES: permission denied' }, methods), null)
+  assert.equal(maybeAuthRequiredError('permission denied', methods), null)
+  assert.equal(maybeAuthRequiredError(null, methods), null)
+  assert.equal(maybeAuthRequiredError(undefined, methods), null)
+})

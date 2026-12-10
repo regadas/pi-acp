@@ -8,7 +8,9 @@ import { RequestError, type AuthMethod } from '@agentclientprotocol/sdk/unstable
  * initialize, so the error data never claims a method this client cannot use.
  */
 export function maybeAuthRequiredError(err: unknown, authMethods: AuthMethod[] = []): RequestError | null {
-  const msg = String((err as any)?.message ?? err ?? '')
+  const message =
+    typeof err === 'object' && err !== null && 'message' in err ? (err as { message?: unknown }).message : undefined
+  const msg = String(message ?? err ?? '')
   const s = msg.toLowerCase()
 
   // MCP session state is per-connection; a login cannot fix it, so MCP errors

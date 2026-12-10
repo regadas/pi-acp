@@ -1,23 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { mkdir, open, realpath, rename, stat, unlink, type FileHandle } from 'node:fs/promises'
-import { dirname, parse } from 'node:path'
+import { mkdir, open, rename, stat, unlink, type FileHandle } from 'node:fs/promises'
 import { RequestError } from '@agentclientprotocol/sdk/unstable'
 import { PiRpcSpawnError } from '../pi-rpc/process.js'
-import { appendPathSegments } from '../pi-rpc/raw-path.js'
+import { appendPathSegments, resolvePhysicalPath } from '../pi-rpc/raw-path.js'
 import { parseValidatedSessionHeader, readBoundedSessionHeader } from './session-repository.js'
 import { SessionStoreCorruptError } from './session-store.js'
-
-async function resolvePhysicalPath(rawPath: string): Promise<string> {
-  if (!/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(rawPath)) return realpath(rawPath)
-  const { root } = parse(rawPath)
-  let current = root || '.'
-  for (const segment of rawPath.slice(root.length).split(/[\\/]+/)) {
-    if (!segment || segment === '.') continue
-    current = segment === '..' ? dirname(await realpath(current)) : appendPathSegments(current, segment)
-  }
-  return realpath(current)
-}
 
 export async function unlinkIfPresent(filePath: string): Promise<boolean> {
   try {

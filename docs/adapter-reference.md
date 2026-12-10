@@ -215,17 +215,15 @@ selectors `-k`/`-v` and the timeout overrides `--timeout`/`--startup-timeout`/`-
 passed through (e.g. `npm run eval:tck -- -k diagnostics`); every other extra argument, including
 protocol, report, agent, checkout and logout options and the `--` separator, is rejected as a setup
 error. The run summary surfaces untested mandatory requirements, unexercised cancellation and
-auth/version blocking instead of implying coverage. Known limitation: pi-acp does not bridge
-client-provided MCP servers, so
-`ACP-SESSION-003` (session/new with a stdio MCP server) fails by design and `ACP-SESSION-004`
-(connecting to it) is skipped on that prerequisite — the suite runs against the v1-unstable schema
-superset and the verdict is expected to stay NOT CONFORMANT —
-and the synthetic provider exercises real Pi transport, model selection, session persistence and
-cancellable turns, not real tools, provider intelligence or Zed UI behavior. CI runs it in an isolated
-diagnostics job (pinned TCK checkout, uv, installed pi 1.2.0) that builds the adapter in a separate step
-and then tolerates only the exit-0/exit-1
-conformance verdicts in the TCK step — re-raising harness/setup/timeout failures (exit 3) and any
-build/launcher failure — and uploads the report with
+auth/version blocking instead of implying coverage. Supported client-provided MCP server transports
+(`stdio`, `http`, and `acp`) are bridged across session lifecycle methods (while legacy `sse` is
+rejected with `-32602`); the suite runs against the v1-unstable schema superset, conformance verdicts
+(exit 0/1) are recorded as diagnostics (not gating), and the synthetic provider exercises real Pi
+transport, model selection, session persistence and cancellable turns, not real tools, provider
+intelligence or Zed UI behavior. CI runs it in an isolated diagnostics job (pinned TCK checkout, uv,
+installed pinned pi) that builds the adapter in a separate step and then tolerates only the
+exit-0/exit-1 conformance verdicts in the TCK step — re-raising harness/setup/timeout failures
+(exit 3) and any build/launcher failure — and uploads the report with
 `always()`; it never gates a required job.
 `npm run eval:subagents:completion`, `npm run eval:subagents:cancel` and `npm run eval:subagents:telemetry`
 are explicit manual probes, not CI coverage: they additionally require `PI_ACP_EVAL_SUBAGENTS` pointing at a clean

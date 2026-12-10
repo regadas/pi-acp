@@ -79,7 +79,7 @@ export function combineOwnedTurnUsage(completed: Usage | null, current: Usage | 
   return completed ?? current ?? undefined
 }
 
-export type ParsedSessionStatsUsage = {
+type ParsedSessionStatsUsage = {
   usageUpdate?: {
     update: Extract<SessionUpdate, { sessionUpdate: 'usage_update' }>
     dedupKey: string

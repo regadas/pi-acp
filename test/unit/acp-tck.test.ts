@@ -66,7 +66,7 @@ test('CI runs the pinned TCK as a diagnostics job that tolerates verdict exits a
     'the tck job must pin setup-uv to the verified v10.4.0 commit SHA'
   )
   assert.ok(
-    job.includes('npm install --global @earendil-works/pi-coding-agent@1.7.0'),
+    job.includes('npm install --global @earendil-works/pi-coding-agent@1.8.0'),
     'the tck job must install the pinned pi'
   )
   assert.ok(job.includes('PI_ACP_TCK_DIR'), 'the tck job must point the runner at its checkout')
@@ -96,10 +96,17 @@ test('CI runs the pinned TCK as a diagnostics job that tolerates verdict exits a
   assert.ok(!ci.slice(0, start).includes('continue-on-error:'), 'the existing required jobs must stay blocking')
 })
 
-test('docs state the MCP conformance outcome truthfully and bound the passthrough', () => {
+test('docs and CI state MCP bridging and diagnostic TCK policy truthfully and bound the passthrough', () => {
   const docs = readFileSync(join(repoRoot, 'docs', 'adapter-reference.md'), 'utf8')
-  assert.match(docs, /ACP-SESSION-003[^]*?fail/, 'docs must say ACP-SESSION-003 fails')
-  assert.match(docs, /ACP-SESSION-004[^]*?skipped/, 'docs must say ACP-SESSION-004 is skipped, not failed')
+  const ci = readFileSync(join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8')
+  assert.ok(!docs.includes('does not bridge\nclient-provided MCP servers'), 'docs must not keep stale non-MCP claim')
+  assert.ok(!docs.includes('does not bridge client-provided MCP servers'), 'docs must not keep stale non-MCP claim')
+  assert.ok(
+    !ci.includes('does not bridge\n  # client-provided MCP servers'),
+    'ci.yml must not keep stale non-MCP claim'
+  )
+  assert.match(docs, /`stdio`, `http`, and `acp`[^]*?bridged/, 'docs must document bridged MCP transports')
+  assert.match(docs, /recorded as diagnostics \(not gating\)/, 'docs must state TCK verdicts are diagnostic only')
   assert.match(docs, /`-k`/, 'docs must document the accepted diagnostic selectors')
   assert.match(docs, /rejected as a setup\s+error/, 'docs must state that other extra arguments are rejected')
   assert.match(docs, /Bun re-exec is not\s+exercised/, 'docs must not claim Bun runtime proof for the TCK')

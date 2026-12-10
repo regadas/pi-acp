@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import type { SessionUpdate } from '@agentclientprotocol/sdk/unstable'
 import { V2ClientConnection } from '../../src/acp/v2/client.js'
-import { replayEntryId, replayUpdate } from '../../src/acp/replay-entry-id.js'
+import { replayEntryId, replayUpdate, sessionSourceSeq } from '../../src/acp/replay-entry-id.js'
 
 function makeConn() {
   const sent: { sessionId: string; update: v2.SessionUpdate }[] = []
@@ -708,4 +708,257 @@ test('V2ClientConnection: outer teardown discards stale engine updates from an i
     update: { sessionUpdate: 'notice', severity: 'info', title: 'fresh-live-notice' }
   })
   assert.deepEqual(delivered, ['replay:fail-A', 'notice:fresh-live-notice'])
+})
+
+test('V2ClientConnection: evictIfQuiescent is a no-op during replay, live flush, or in-flight delivery, evicts only target once quiescent, and preserves control session', async () => {
+  const sent: { sessionId: string; update: v2.SessionUpdate }[] = []
+  let flushEntered!: () => void
+  const flushEnteredPromise = new Promise<void>(resolve => {
+    flushEntered = resolve
+  })
+  let releaseFlush!: () => void
+  const flushGate = new Promise<void>(resolve => {
+    releaseFlush = resolve
+  })
+  let liveDeliveryEntered!: () => void
+  const liveDeliveryEnteredPromise = new Promise<void>(resolve => {
+    liveDeliveryEntered = resolve
+  })
+  let releaseLiveDelivery!: () => void
+  const liveDeliveryGate = new Promise<void>(resolve => {
+    releaseLiveDelivery = resolve
+  })
+
+  const ctx = {
+    notify: async (_method: unknown, params: { sessionId: string; update: v2.SessionUpdate }) => {
+      if (
+        params.sessionId === 'target' &&
+        params.update.sessionUpdate === 'user_message' &&
+        (params.update as { messageId?: string }).messageId === 'buffered-v2'
+      ) {
+        flushEntered()
+        await flushGate
+      }
+      if (
+        params.sessionId === 'target' &&
+        params.update.sessionUpdate === 'agent_message_chunk' &&
+        (params.update as { content?: { text?: string } }).content?.text === 'in-flight-live'
+      ) {
+        liveDeliveryEntered()
+        await liveDeliveryGate
+      }
+      sent.push(params)
+    }
+  } as unknown as v2.AgentContext
+  const conn = new V2ClientConnection(ctx)
+
+  const sourcedChunk = (text: string, seq: number): SessionUpdate =>
+    ({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text },
+      [sessionSourceSeq]: seq
+    }) as SessionUpdate
+
+  const sourcedNotice = (title: string, seq: number): SessionUpdate =>
+    ({
+      sessionUpdate: 'notice',
+      severity: 'info',
+      title,
+      [sessionSourceSeq]: seq
+    }) as SessionUpdate
+
+  // Seed minLiveSourceSeq and currentMessage on both control and target sessions.
+  await conn.replaying('control', async (_finalize, _discard, acceptLiveSource) => {
+    acceptLiveSource(5)
+  })
+  await conn.sessionUpdate({ sessionId: 'control', update: sourcedChunk('ctrl-1', 5) })
+  const controlMsgId1 = (sent.at(-1)!.update as { messageId: string }).messageId
+
+  await conn.replaying('target', async (_finalize, _discard, acceptLiveSource) => {
+    acceptLiveSource(5)
+  })
+  await conn.sessionUpdate({ sessionId: 'target', update: sourcedChunk('target-1', 5) })
+
+  // Enter replay on target, raise source floor to 10, queue a buffered v2 send,
+  // and verify evictIfQuiescent('target') is a no-op during active replay.
+  let bufferedSendResolved = false
+  let bufferedSend!: Promise<void>
+  const replayPromise = conn.replaying('target', async (finalize, _discard, acceptLiveSource) => {
+    acceptLiveSource(10)
+    bufferedSend = conn
+      .send('target', {
+        sessionUpdate: 'user_message',
+        messageId: 'buffered-v2',
+        content: [{ type: 'text', text: 'queued during replay' }]
+      })
+      .then(() => {
+        bufferedSendResolved = true
+      })
+    assert.equal(conn.evictIfQuiescent('target'), false)
+    await conn.sessionUpdate({ sessionId: 'target', update: sourcedNotice('stale-during-replay', 9) })
+    await finalize()
+  })
+
+  // Now post-replay live flush is blocked delivering buffered-v2.
+  await flushEnteredPromise
+  assert.equal(bufferedSendResolved, false)
+
+  // evictIfQuiescent('target') must remain a no-op during the blocked post-replay live flush.
+  assert.equal(conn.evictIfQuiescent('target'), false)
+  await conn.sessionUpdate({ sessionId: 'target', update: sourcedNotice('stale-during-flush', 9) })
+  assert.equal(bufferedSendResolved, false)
+
+  releaseFlush()
+  await Promise.all([replayPromise, bufferedSend])
+  assert.equal(bufferedSendResolved, true, 'buffered app send still resolves cleanly')
+
+  const noticeTitles = (sessionId: string) =>
+    sent
+      .filter(item => item.sessionId === sessionId && item.update.sessionUpdate === 'notice')
+      .map(item => (item.update as { title?: string }).title)
+  assert.deepEqual(noticeTitles('target'), [], 'stale predecessor updates stayed filtered during replay and flush')
+
+  // While a deliverLiveUpdate is in flight for target, evictIfQuiescent('target') must be a no-op
+  // and minLiveSourceSeq must keep filtering stale seq = 9 updates.
+  const inFlightDelivery = conn.sessionUpdate({ sessionId: 'target', update: sourcedChunk('in-flight-live', 10) })
+  await liveDeliveryEnteredPromise
+  assert.equal(conn.evictIfQuiescent('target'), false)
+  await conn.sessionUpdate({ sessionId: 'target', update: sourcedNotice('stale-during-live-delivery', 9) })
+  assert.deepEqual(noticeTitles('target'), [], 'stale update stayed filtered while deliverLiveUpdate was in flight')
+  releaseLiveDelivery()
+  await inFlightDelivery
+  const inFlightTargetMsgId = (
+    sent.filter(item => item.sessionId === 'target' && item.update.sessionUpdate === 'agent_message_chunk').at(-1)!
+      .update as { messageId: string }
+  ).messageId
+
+  // Populate target's currentMessage while quiescent and confirm floor and grouping held through in-flight eviction attempt.
+  await conn.sessionUpdate({ sessionId: 'target', update: sourcedChunk('target-pre-evict', 10) })
+  const targetPreEvictMsgId = (
+    sent.filter(item => item.sessionId === 'target' && item.update.sessionUpdate === 'agent_message_chunk').at(-1)!
+      .update as { messageId: string }
+  ).messageId
+  assert.equal(targetPreEvictMsgId, inFlightTargetMsgId, 'currentMessage was not evicted during in-flight delivery')
+  await conn.sessionUpdate({ sessionId: 'target', update: sourcedNotice('stale-pre-evict', 9) })
+  assert.deepEqual(noticeTitles('target'), [])
+
+  // Now target is quiescent: evict only target.
+  assert.equal(conn.evictIfQuiescent('target'), true, 'quiescent target must be evicted')
+
+  const internal = conn as unknown as {
+    minLiveSourceSeq: Map<string, number>
+    currentMessage: Map<string, unknown>
+  }
+  assert.equal(internal.minLiveSourceSeq.has('target'), false, 'target minLiveSourceSeq floor must be deleted')
+  assert.equal(internal.currentMessage.has('target'), false, 'target currentMessage entry must be deleted')
+  assert.equal(internal.minLiveSourceSeq.has('control'), true, 'control minLiveSourceSeq floor must be preserved')
+  assert.equal(internal.currentMessage.has('control'), true, 'control currentMessage entry must be preserved')
+
+  // Control session remains completely intact: stale floor and chunk grouping still hold.
+  await conn.sessionUpdate({ sessionId: 'control', update: sourcedNotice('stale-control', 4) })
+  assert.deepEqual(noticeTitles('control'), [], 'control minLiveSourceSeq remained intact')
+  const controlCountBefore = sent.filter(item => item.sessionId === 'control').length
+  await conn.sessionUpdate({ sessionId: 'control', update: sourcedChunk('ctrl-2', 5) })
+  const newControlUpdates = sent.filter(item => item.sessionId === 'control').slice(controlCountBefore)
+  assert.equal(newControlUpdates.length, 1, 'control must deliver the new chunk')
+  assert.equal(
+    (newControlUpdates[0]!.update as { messageId: string }).messageId,
+    controlMsgId1,
+    'control currentMessage grouping remained intact'
+  )
+
+  // Target was evicted: reopened session with monotonic sourceSeq starts a fresh messageId group.
+  const targetCountBefore = sent.filter(item => item.sessionId === 'target').length
+  await conn.sessionUpdate({ sessionId: 'target', update: sourcedChunk('reopened-1', 11) })
+  await conn.sessionUpdate({ sessionId: 'target', update: sourcedChunk('reopened-2', 11) })
+  const reopenedTargetUpdates = sent.filter(item => item.sessionId === 'target').slice(targetCountBefore)
+  assert.equal(reopenedTargetUpdates.length, 2, 'reopened target must deliver both new updates')
+  const reopenedMsgId1 = (reopenedTargetUpdates[0]!.update as { messageId: string }).messageId
+  const reopenedMsgId2 = (reopenedTargetUpdates[1]!.update as { messageId: string }).messageId
+  assert.notEqual(reopenedMsgId1, targetPreEvictMsgId, 'target starts a fresh messageId after eviction')
+  assert.equal(reopenedMsgId2, reopenedMsgId1, 'reopened target groups consecutive chunks under the new messageId')
+})
+
+test('V2ClientConnection: evictWhenQuiescent retries automatically once blocked delivery settles and skips if reopened', async () => {
+  let entered!: () => void
+  let release!: () => void
+  const resetGate = () => {
+    const enteredPromise = new Promise<void>(resolve => {
+      entered = resolve
+    })
+    const gate = new Promise<void>(resolve => {
+      release = resolve
+    })
+    return { enteredPromise, gate }
+  }
+
+  let currentGate = resetGate()
+  const ctx = {
+    notify: async (_method: unknown, params: { sessionId: string; update: v2.SessionUpdate }) => {
+      if (
+        params.update.sessionUpdate === 'agent_message_chunk' &&
+        (params.update as { content?: { text?: string } }).content?.text === 'blocked'
+      ) {
+        entered()
+        await currentGate.gate
+      }
+    }
+  } as unknown as v2.AgentContext
+  const conn = new V2ClientConnection(ctx)
+  const internal = conn as unknown as {
+    minLiveSourceSeq: Map<string, number>
+    currentMessage: Map<string, unknown>
+    pendingEvictions: Map<string, () => boolean>
+  }
+
+  const sourcedChunk = (text: string, seq: number): SessionUpdate =>
+    ({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text },
+      [sessionSourceSeq]: seq
+    }) as SessionUpdate
+
+  // Case 1: canEvict stays true -> deferred eviction runs automatically once in-flight delivery finishes.
+  await conn.replaying('s-evict', async (_finalize, _discard, acceptLiveSource) => {
+    acceptLiveSource(7)
+  })
+  const blocked1 = conn.sessionUpdate({ sessionId: 's-evict', update: sourcedChunk('blocked', 7) })
+  await currentGate.enteredPromise
+
+  assert.equal(
+    conn.evictWhenQuiescent('s-evict', () => true),
+    false,
+    'eviction must defer while live delivery is in flight'
+  )
+  assert.equal(internal.minLiveSourceSeq.has('s-evict'), true)
+  assert.equal(internal.currentMessage.has('s-evict'), true)
+
+  release()
+  await blocked1
+
+  assert.equal(internal.minLiveSourceSeq.has('s-evict'), false, 'deferred eviction must delete minLiveSourceSeq')
+  assert.equal(internal.currentMessage.has('s-evict'), false, 'deferred eviction must delete currentMessage')
+  assert.equal(internal.pendingEvictions.has('s-evict'), false, 'pendingEvictions entry must be cleared after retry')
+
+  // Case 2: canEvict flips false (session reopened) before delivery settles -> deferred eviction is skipped.
+  currentGate = resetGate()
+  await conn.replaying('s-reopen', async (_finalize, _discard, acceptLiveSource) => {
+    acceptLiveSource(9)
+  })
+  const blocked2 = conn.sessionUpdate({ sessionId: 's-reopen', update: sourcedChunk('blocked', 9) })
+  await currentGate.enteredPromise
+
+  let canEvict = true
+  assert.equal(
+    conn.evictWhenQuiescent('s-reopen', () => canEvict),
+    false
+  )
+  canEvict = false
+
+  release()
+  await blocked2
+
+  assert.equal(internal.minLiveSourceSeq.get('s-reopen'), 9, 'reopened session must keep its minLiveSourceSeq floor')
+  assert.equal(internal.currentMessage.has('s-reopen'), true, 'reopened session must keep its currentMessage entry')
+  assert.equal(internal.pendingEvictions.has('s-reopen'), false, 'skipped pendingEvictions entry must be cleared')
 })

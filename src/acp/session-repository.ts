@@ -8,7 +8,7 @@ import { getAgentDir, getGlobalPiSettings, getMergedPiSettings } from './pi-sett
 import { directoriesAlias, directoryKey, type DirectoryKey } from './session-cwd.js'
 import { SessionStore, boundedAll, type StoredSession } from './session-store.js'
 
-export type SessionRecord = {
+type SessionRecord = {
   sessionId: string
   cwd: string
   title: string | null
@@ -66,15 +66,15 @@ export function resolveSessionDirectory(
   return { path: defaultSessionDirectory(cwd, agentDir), custom: false }
 }
 
-export type BoundedHeaderLine = { status: 'oversized' } | { status: 'ok'; line: string; headerEnd: number }
+type BoundedHeaderLine = { status: 'oversized' } | { status: 'ok'; line: string; headerEnd: number }
 
-export type ParsedSessionHeader = Record<string, unknown> & {
+type ParsedSessionHeader = Record<string, unknown> & {
   type: 'session'
   id: string
   cwd: string
 }
 
-export type SessionHeaderParseResult =
+type SessionHeaderParseResult =
   | { ok: true; header: ParsedSessionHeader }
   | { ok: false; reason: 'empty' | 'invalid-json' | 'not-object' | 'invalid-fields' }
 

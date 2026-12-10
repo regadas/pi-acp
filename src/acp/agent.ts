@@ -1366,6 +1366,14 @@ export class PiAcpAgent {
     return this.sessions.maybeGet(sessionId) !== undefined
   }
 
+  hasRetiringSession(sessionId: string): boolean {
+    return this.sessions.hasRetiringSession(sessionId)
+  }
+
+  whenSessionRetired(sessionId: string): Promise<void> {
+    return this.sessions.whenSessionRetired(sessionId)
+  }
+
   /**
    * Whether the session is persisted and a prompt could restore it; false
    * for unknown sessions. Checked after {@link hasLiveSession}; the restore

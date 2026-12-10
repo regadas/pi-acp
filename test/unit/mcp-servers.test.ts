@@ -115,6 +115,7 @@ test('normalizeClientMcpServers: enforces transport, security, naming, count, an
     [{ type: 'stdio', name: 'blank-cmd', command: '   ' }],
     [{ type: 'stdio', name: 'rel-cmd', command: 'npx' }],
     [{ type: 'stdio', name: 'dot-rel-cmd', command: './server' }],
+    [{ type: 'stdio', name: 'drive-rel-cmd', command: 'C:relative\\mcp.exe' }],
     [{ type: 'stdio', name: 'tilde-cmd', command: '~/server' }],
     [{ type: 'stdio', name: 'lf-cmd', command: '/bin/echo\nwhoami' }],
     [{ type: 'stdio', name: 'nul-arg', command: '/bin/echo', args: ['ok\0bad'] }],
@@ -253,6 +254,27 @@ test('normalizeClientMcpServers: enforces transport, security, naming, count, an
   ]
   assert.throws(() => normalizeClientMcpServers(oversized), isInvalidParams)
 })
+
+test(
+  'normalizeClientMcpServers: accepts Windows drive and UNC stdio commands on win32 and rejects drive-relative paths',
+  { skip: process.platform !== 'win32' },
+  () => {
+    const specs = normalizeClientMcpServers([
+      { type: 'stdio', name: 'win_drive', command: 'C:\\Tools\\mcp.exe', args: ['--stdio'] },
+      { type: 'stdio', name: 'win_drive_slash', command: 'D:/Tools/mcp.cmd' },
+      { type: 'stdio', name: 'win_unc', command: '\\\\fileserver\\share\\mcp.exe' }
+    ])
+    assert.deepEqual(specs, [
+      { type: 'stdio', name: 'win_drive', command: 'C:\\Tools\\mcp.exe', args: ['--stdio'], env: [] },
+      { type: 'stdio', name: 'win_drive_slash', command: 'D:/Tools/mcp.cmd', args: [], env: [] },
+      { type: 'stdio', name: 'win_unc', command: '\\\\fileserver\\share\\mcp.exe', args: [], env: [] }
+    ])
+    assert.throws(
+      () => normalizeClientMcpServers([{ type: 'stdio', name: 'drive_rel', command: 'C:relative\\mcp.exe' }]),
+      isInvalidParams
+    )
+  }
+)
 
 test('clientMcpServerSpecsEqual compares canonical specs order-independently for servers, stdio.env, and HTTP headers', () => {
   const a: ClientMcpServerSpec[] = [

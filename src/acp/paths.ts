@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path'
  * We intentionally keep this separate from pi's own ~/.pi/agent/* directory.
  * PI_ACP_DIR overrides the location (mirrors pi's PI_CODING_AGENT_DIR).
  */
-export function getPiAcpDir(): string {
+function getPiAcpDir(): string {
   return process.env.PI_ACP_DIR ? resolve(process.env.PI_ACP_DIR) : join(homedir(), '.pi', 'pi-acp')
 }
 

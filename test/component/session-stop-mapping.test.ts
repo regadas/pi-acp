@@ -473,11 +473,25 @@ for (const ending of ['success', 'error', 'cancel', 'exit'] as const) {
       'streamedToolCalls',
       'fileSnapshots',
       'fileMutationToolCallIds',
-      'bashToolCallIds',
-      'subagentToolCallIds',
-      'bashOutputSnapshots'
+      'subagentToolCallIds'
     ])
-      assert.equal((session as any)[name].size, 0, name)
+      assert.equal((session as unknown as Record<string, { size: number }>)[name]!.size, 0, name)
+    const bash = (
+      session as unknown as {
+        bash: {
+          bashToolCallIds: Set<string>
+          bashOutputSnapshots: Map<string, unknown>
+          v2TerminalCommands: Map<string, unknown>
+          genericBashEmittedMeasure: Map<string, unknown>
+          genericBashSnapshots: Map<string, unknown>
+        }
+      }
+    ).bash
+    assert.equal(bash.bashToolCallIds.size, 0, 'bashToolCallIds')
+    assert.equal(bash.bashOutputSnapshots.size, 0, 'bashOutputSnapshots')
+    assert.equal(bash.v2TerminalCommands.size, 0, 'v2TerminalCommands')
+    assert.equal(bash.genericBashEmittedMeasure.size, 0, 'genericBashEmittedMeasure')
+    assert.equal(bash.genericBashSnapshots.size, 0, 'genericBashSnapshots')
     if (ending === 'exit') return
     const before = conn.updates.length
     proc.emit({

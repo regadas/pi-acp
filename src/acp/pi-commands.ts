@@ -1,6 +1,6 @@
 import type { AvailableCommand } from '@agentclientprotocol/sdk/unstable'
 
-export type PiRpcCommandInfo = {
+type PiRpcCommandInfo = {
   name?: unknown
   description?: unknown
   source?: unknown

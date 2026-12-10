@@ -49,7 +49,7 @@ export type PiRpcEvent = {
   | { type: string }
 )
 
-export type DecodedPiRecord = PiRpcResponse | PiRpcEvent
+type DecodedPiRecord = PiRpcResponse | PiRpcEvent
 
 const KNOWN_EVENTS = new Set([
   'agent_start',

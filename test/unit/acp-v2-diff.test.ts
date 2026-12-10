@@ -282,6 +282,30 @@ test('128 KiB cap is enforced in UTF-8 bytes rather than UTF-16 code units', () 
   assert.deepEqual(modDiff.changes, [{ operation: 'modify', path: '/repo/cjk-mod.txt', fileType: 'text' }])
 })
 
+test('byte-cap boundary: no-newline marker fits at exact MAX_DIFF_PATCH_BYTES and aborts at +1 byte', () => {
+  const path = '/repo/eof-cap.txt'
+  const markerLine = '\\ No newline at end of file\n'
+  const probe = buildGitPatch(path, 'a\n', 'x')
+  assert.ok(probe && probe.endsWith(markerLine))
+  const overhead = Buffer.byteLength(probe, 'utf8') - 1
+  const exactBody = 'x'.repeat(MAX_DIFF_PATCH_BYTES - overhead)
+
+  const exactPatch = buildGitPatch(path, 'a\n', exactBody)
+  assert.ok(exactPatch, 'one-line no-newline change should fit at exact MAX_DIFF_PATCH_BYTES')
+  assert.equal(Buffer.byteLength(exactPatch, 'utf8'), MAX_DIFF_PATCH_BYTES)
+  assert.ok(exactPatch.endsWith(markerLine))
+  assert.equal(applyGitPatch('a\n', exactPatch), exactBody)
+
+  // +1 byte: the added data line itself stays under the cap while the trailing no-newline marker exceeds it.
+  const overBody = exactBody + 'x'
+  const bytesBeforeMarker = Buffer.byteLength(exactPatch, 'utf8') - Buffer.byteLength(markerLine, 'utf8') + 1
+  assert.ok(bytesBeforeMarker < MAX_DIFF_PATCH_BYTES)
+  assert.equal(bytesBeforeMarker + Buffer.byteLength(markerLine, 'utf8'), MAX_DIFF_PATCH_BYTES + 1)
+  assert.equal(buildGitPatch(path, 'a\n', overBody), undefined)
+  const overDiff = assertValidDiff(path, 'a\n', overBody)
+  assert.equal(overDiff.patch, undefined)
+})
+
 test('NUL bytes and lone surrogates omit git_patch and guard fileType on non-text outputs', () => {
   for (const bad of ['abc\0def\n', 'abc\uD800def\n']) {
     assert.equal(buildGitPatch('/repo/bin.dat', null, bad), undefined)

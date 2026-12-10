@@ -11,7 +11,7 @@ import type {
 export type RequestOptions = { cancellationSignal?: AbortSignal }
 
 /** ACP v2 display-only terminal updates emitted by the engine on v2 connections. */
-export type DisplayTerminalUpdate =
+type DisplayTerminalUpdate =
   | {
       sessionUpdate: 'terminal_update'
       terminalId: string

@@ -1115,12 +1115,39 @@ test('late toolcall_start for executing acp_plan does not wipe another tool buff
       }
     })
 
-    // 5) Subsequent ID-less toolcall_delta for the normal tool at contentIndex 0 must retain accumulated args,
-    // and its tool_execution_end must still complete normally as a read tool (not suppressed as a plan).
+    // 5) Subsequent ID-less toolcall_delta for the normal tool at contentIndex 0 must retain accumulated args.
     proc.emit({
       type: 'message_update',
       assistantMessageEvent: { type: 'toolcall_delta', contentIndex: 0, argumentsDelta: '"README.md"}' }
     })
+
+    // 6) Once the normal tool is in_progress, an ID-less acp_plan toolcall_end at contentIndex 0 must not
+    // delete its indexed argument buffer; normal completion cleans up the buffer instead.
+    proc.emit({
+      type: 'tool_execution_start',
+      toolCallId: 'call_read_1',
+      toolName: 'read',
+      args: { path: 'README.md' }
+    })
+    proc.emit({
+      type: 'message_update',
+      assistantMessageEvent: {
+        type: 'toolcall_end',
+        contentIndex: 0,
+        toolCall: { name: ACP_PLAN_TOOL_NAME }
+      }
+    })
+    const streamedToolCalls = (
+      session as unknown as {
+        streamedToolCalls: Map<number, { id: string; name: string | null; argumentsText: string }>
+      }
+    ).streamedToolCalls
+    assert.deepEqual(streamedToolCalls.get(0), {
+      id: 'call_read_1',
+      name: 'read',
+      argumentsText: '{"path":"README.md"}'
+    })
+
     proc.emit({
       type: 'tool_execution_end',
       toolCallId: 'call_read_1',
@@ -1128,6 +1155,7 @@ test('late toolcall_start for executing acp_plan does not wipe another tool buff
       isError: false,
       result: { content: [{ type: 'text', text: '# Hello' }] }
     })
+    assert.equal(streamedToolCalls.has(0), false, 'normal completion cleans up the indexed argument buffer')
     await tick()
 
     const readUpdates = conn.updates
@@ -1136,9 +1164,15 @@ test('late toolcall_start for executing acp_plan does not wipe another tool buff
         u =>
           (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') && u.toolCallId === 'call_read_1'
       )
-    assert.ok(readUpdates.length >= 3, 'normal tool should receive initial card, delta update, and completion')
-    const deltaUpdate = readUpdates[readUpdates.length - 2]!
-    assert.equal(deltaUpdate.sessionUpdate, 'tool_call_update')
+    assert.ok(readUpdates.length >= 4, 'normal tool should receive initial card, delta, in_progress, and completion')
+    const deltaUpdate = readUpdates.find(
+      u =>
+        u.sessionUpdate === 'tool_call_update' &&
+        u.rawInput !== undefined &&
+        'path' in (u.rawInput as Record<string, unknown>) &&
+        u.status !== 'in_progress'
+    )
+    assert.ok(deltaUpdate && deltaUpdate.sessionUpdate === 'tool_call_update')
     assert.deepEqual(deltaUpdate.rawInput, { path: 'README.md' })
     const endUpdate = readUpdates[readUpdates.length - 1]!
     assert.equal(endUpdate.sessionUpdate, 'tool_call_update')
@@ -1146,92 +1180,420 @@ test('late toolcall_start for executing acp_plan does not wipe another tool buff
     assert.equal(
       conn.updates.some(u => u.update.sessionUpdate === 'plan_update' || u.update.sessionUpdate === 'plan_removed'),
       false,
-      'stray ID-less acp_plan delta must not emit plan updates'
+      'stray ID-less acp_plan delta/end must not emit plan updates'
     )
   } finally {
     session.dispose()
   }
 })
 
-test('replaySessionHistory does not overwrite newer live activeLegacyPlanId updated during getEntries', async () => {
+test('replaySessionHistory holds legacy checklist operations across load: overlap dedup, gated ordering, post-boundary retention, and failure/supersede discard', async () => {
   const oldEntry = { content: 'Old replayed step', status: 'in_progress' as const, priority: 'medium' as const }
   const liveEntry = { content: 'New live step', status: 'in_progress' as const, priority: 'high' as const }
+  const newEntry = { content: 'Post-snapshot step', status: 'pending' as const, priority: 'low' as const }
 
-  const proc = new FakePiRpcProcess()
-  proc.entrySnapshot = {
-    entries: [
-      {
-        type: 'message',
-        id: 'e1',
-        parentId: null,
-        message: {
-          role: 'toolResult',
-          toolCallId: 'call_old_plan',
-          toolName: ACP_PLAN_TOOL_NAME,
-          isError: false,
-          content: [{ type: 'text', text: 'ok' }],
-          details: { kind: 'acp_plan', type: 'items', planId: 'old-plan', entries: [oldEntry] }
-        }
-      }
-    ],
-    leafId: 'e1'
-  }
-
-  const conn = new FakeAgentSideConnection()
-  const session = new PiAcpSession({
-    sessionId: 's-legacy-race',
-    cwd: testCwd,
-    proc: proc as unknown as PiRpcProcess,
-    conn: asAgentConn(conn),
-    supportsPlanOperations: false
+  const makePlanEntry = (id: string, toolCallId: string, details: unknown) => ({
+    type: 'message',
+    id,
+    parentId: null,
+    message: {
+      role: 'toolResult',
+      toolCallId,
+      toolName: ACP_PLAN_TOOL_NAME,
+      isError: false,
+      content: [{ type: 'text', text: 'ok' }],
+      details
+    }
   })
 
-  const baseGetEntries = proc.getEntries.bind(proc)
-  proc.getEntries = async beforeResponseResolve => {
-    // Simulate a live acp_plan result arriving while getEntries is in flight.
+  const emitLivePlan = (proc: FakePiRpcProcess, toolCallId: string, details: unknown) => {
     proc.emit({
       type: 'tool_execution_end',
-      toolCallId: 'call_live_plan',
+      toolCallId,
       toolName: ACP_PLAN_TOOL_NAME,
       isError: false,
-      result: {
-        details: { kind: 'acp_plan', type: 'items', planId: 'live-plan', entries: [liveEntry] }
-      }
+      result: { details }
     })
-    return baseGetEntries(beforeResponseResolve)
   }
 
-  try {
-    await replaySessionHistory({
-      session,
+  const planUpdates = (conn: FakeAgentSideConnection) =>
+    conn.updates.filter(u => u.update.sessionUpdate === 'plan').map(u => JSON.parse(JSON.stringify(u.update)))
+
+  // (a) Pre-response overlap is consumed once while unmatched live operation is retained in order.
+  {
+    const proc = new FakePiRpcProcess()
+    const oldDetails = { kind: 'acp_plan', type: 'items', planId: 'old-plan', entries: [oldEntry] }
+    proc.entrySnapshot = {
+      entries: [makePlanEntry('e1', 'call_old_plan', oldDetails)],
+      leafId: 'e1'
+    }
+    const conn = new FakeAgentSideConnection()
+    const session = new PiAcpSession({
+      sessionId: 's-legacy-overlap',
       cwd: testCwd,
-      supportsTerminalOutputMeta: false,
-      supportsPlanOperations: false,
-      assertActive: () => {},
-      sendUpdate: async () => {}
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(conn),
+      supportsPlanOperations: false
     })
+    const baseGetEntries = proc.getEntries.bind(proc)
+    proc.getEntries = async beforeResponseResolve => {
+      emitLivePlan(proc, 'call_old_plan', oldDetails)
+      emitLivePlan(proc, 'call_live_plan', {
+        kind: 'acp_plan',
+        type: 'items',
+        planId: 'live-plan',
+        entries: [liveEntry]
+      })
+      return baseGetEntries(beforeResponseResolve)
+    }
 
-    // A subsequent live remove for 'live-plan' must still clear the legacy slot (not be ignored due to stale 'old-plan').
-    proc.emit({
-      type: 'tool_execution_end',
-      toolCallId: 'call_live_remove',
-      toolName: ACP_PLAN_TOOL_NAME,
-      isError: false,
-      result: {
-        details: { kind: 'acp_plan', type: 'remove', planId: 'live-plan' }
-      }
-    })
-    await tick()
+    try {
+      await replaySessionHistory({
+        session,
+        cwd: testCwd,
+        supportsTerminalOutputMeta: false,
+        supportsPlanOperations: false,
+        assertActive: () => {},
+        sendUpdate: n => session.sendSessionUpdate(n)
+      })
 
-    assert.deepEqual(
-      conn.updates.filter(u => u.update.sessionUpdate === 'plan').map(u => u.update),
-      [
+      emitLivePlan(proc, 'call_live_remove', { kind: 'acp_plan', type: 'remove', planId: 'live-plan' })
+      await tick()
+
+      assert.deepEqual(planUpdates(conn), [
+        { sessionUpdate: 'plan', entries: [oldEntry] },
         { sessionUpdate: 'plan', entries: [liveEntry] },
         { sessionUpdate: 'plan', entries: [] }
-      ]
-    )
-  } finally {
-    session.dispose()
+      ])
+    } finally {
+      session.dispose()
+    }
+  }
+
+  // (b) Gated replay send with post-snapshot remove(old) -> items(new), followed by live remove(new) after load.
+  {
+    const proc = new FakePiRpcProcess()
+    proc.entrySnapshot = {
+      entries: [
+        makePlanEntry('e1', 'call_old_plan', {
+          kind: 'acp_plan',
+          type: 'items',
+          planId: 'old-plan',
+          entries: [oldEntry]
+        })
+      ],
+      leafId: 'e1'
+    }
+    const conn = new FakeAgentSideConnection()
+    const session = new PiAcpSession({
+      sessionId: 's-legacy-gated',
+      cwd: testCwd,
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(conn),
+      supportsPlanOperations: false
+    })
+
+    let resolveGateEntered!: () => void
+    const gateEntered = new Promise<void>(resolve => {
+      resolveGateEntered = resolve
+    })
+    let releaseReplayGate!: () => void
+    const replayGate = new Promise<void>(resolve => {
+      releaseReplayGate = resolve
+    })
+    let gatedFirst = false
+
+    try {
+      const replayPromise = replaySessionHistory({
+        session,
+        cwd: testCwd,
+        supportsTerminalOutputMeta: false,
+        supportsPlanOperations: false,
+        assertActive: () => {},
+        sendUpdate: async n => {
+          if (!gatedFirst) {
+            gatedFirst = true
+            resolveGateEntered()
+            await replayGate
+          }
+          await session.sendSessionUpdate(n)
+        }
+      })
+
+      await gateEntered
+      emitLivePlan(proc, 'call_remove_old', { kind: 'acp_plan', type: 'remove', planId: 'old-plan' })
+      emitLivePlan(proc, 'call_new_plan', {
+        kind: 'acp_plan',
+        type: 'items',
+        planId: 'new-plan',
+        entries: [newEntry]
+      })
+      await tick()
+      assert.equal(conn.updates.length, 0, 'held legacy checklist ops must not emit before replay completes')
+
+      releaseReplayGate()
+      await replayPromise
+
+      emitLivePlan(proc, 'call_remove_new', { kind: 'acp_plan', type: 'remove', planId: 'new-plan' })
+      await tick()
+
+      assert.deepEqual(planUpdates(conn), [
+        { sessionUpdate: 'plan', entries: [oldEntry] },
+        { sessionUpdate: 'plan', entries: [] },
+        { sessionUpdate: 'plan', entries: [newEntry] },
+        { sessionUpdate: 'plan', entries: [] }
+      ])
+    } finally {
+      session.dispose()
+    }
+  }
+
+  // (c) Post-boundary operation identical to a retained snapshot entry is NOT deduped.
+  {
+    const proc = new FakePiRpcProcess()
+    const dupDetails = { kind: 'acp_plan', type: 'items', planId: 'dup-plan', entries: [oldEntry] }
+    proc.entrySnapshot = {
+      entries: [makePlanEntry('e1', 'call_dup', dupDetails)],
+      leafId: 'e1'
+    }
+    const conn = new FakeAgentSideConnection()
+    const session = new PiAcpSession({
+      sessionId: 's-legacy-post-boundary',
+      cwd: testCwd,
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(conn),
+      supportsPlanOperations: false
+    })
+    const baseGetEntries = proc.getEntries.bind(proc)
+    proc.getEntries = async beforeResponseResolve => {
+      const snapshot = await baseGetEntries(beforeResponseResolve)
+      // Arrives after beforeResponseResolve captured heldBoundary: must not be consumed.
+      emitLivePlan(proc, 'call_dup', dupDetails)
+      return snapshot
+    }
+
+    try {
+      await replaySessionHistory({
+        session,
+        cwd: testCwd,
+        supportsTerminalOutputMeta: false,
+        supportsPlanOperations: false,
+        assertActive: () => {},
+        sendUpdate: n => session.sendSessionUpdate(n)
+      })
+      await tick()
+
+      assert.deepEqual(planUpdates(conn), [
+        { sessionUpdate: 'plan', entries: [oldEntry] },
+        { sessionUpdate: 'plan', entries: [oldEntry] }
+      ])
+    } finally {
+      session.dispose()
+    }
+  }
+
+  // (d) Failed or superseded load discards its held events without leaking or clearing a newer load's hold.
+  {
+    const proc = new FakePiRpcProcess()
+    const conn = new FakeAgentSideConnection()
+    const session = new PiAcpSession({
+      sessionId: 's-legacy-fail-supersede',
+      cwd: testCwd,
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(conn),
+      supportsPlanOperations: false
+    })
+
+    try {
+      // Failed load discards held op and releases hold.
+      proc.getEntries = async () => {
+        emitLivePlan(proc, 'call_failed_held', {
+          kind: 'acp_plan',
+          type: 'items',
+          planId: 'leaked',
+          entries: [liveEntry]
+        })
+        throw new Error('get_entries failed')
+      }
+      await assert.rejects(
+        () =>
+          replaySessionHistory({
+            session,
+            cwd: testCwd,
+            supportsTerminalOutputMeta: false,
+            supportsPlanOperations: false,
+            assertActive: () => {},
+            sendUpdate: n => session.sendSessionUpdate(n)
+          }),
+        /get_entries failed/
+      )
+      await tick()
+      assert.equal(
+        conn.updates.filter(u => u.update.sessionUpdate === 'plan').length,
+        0,
+        'failed load must discard held events'
+      )
+
+      // Fresh live checklist before the next replay must deliver immediately, proving the failed hold was released.
+      emitLivePlan(proc, 'call_after_failed_load', {
+        kind: 'acp_plan',
+        type: 'items',
+        planId: 'after-failed',
+        entries: [newEntry]
+      })
+      await tick()
+      assert.deepEqual(
+        planUpdates(conn),
+        [{ sessionUpdate: 'plan', entries: [newEntry] }],
+        'failed load must release hold so subsequent live plans deliver immediately'
+      )
+      conn.updates.length = 0
+
+      // Superseded load cannot clear a newer load's hold or leak its own held events.
+      let releaseFirstGetEntries!: () => void
+      const firstGetEntriesGate = new Promise<void>(resolve => {
+        releaseFirstGetEntries = resolve
+      })
+      let releaseSecondGetEntries!: () => void
+      const secondGetEntriesGate = new Promise<void>(resolve => {
+        releaseSecondGetEntries = resolve
+      })
+      let getEntriesCalls = 0
+      const winnerSnapshot = {
+        entries: [
+          makePlanEntry('e1', 'call_winner_replay', {
+            kind: 'acp_plan',
+            type: 'items',
+            planId: 'winner-replay',
+            entries: [oldEntry]
+          })
+        ],
+        leafId: 'e1'
+      }
+      proc.getEntries = async beforeResponseResolve => {
+        getEntriesCalls++
+        if (getEntriesCalls === 1) {
+          emitLivePlan(proc, 'call_stale_held', {
+            kind: 'acp_plan',
+            type: 'items',
+            planId: 'stale-plan',
+            entries: [newEntry]
+          })
+          await firstGetEntriesGate
+          beforeResponseResolve?.()
+          return { entries: [], leafId: null }
+        }
+        await secondGetEntriesGate
+        beforeResponseResolve?.()
+        return winnerSnapshot
+      }
+
+      let load1Active = true
+      const load1 = replaySessionHistory({
+        session,
+        cwd: testCwd,
+        supportsTerminalOutputMeta: false,
+        supportsPlanOperations: false,
+        assertActive: () => {
+          if (!load1Active) throw new Error('superseded')
+        },
+        sendUpdate: n => session.sendSessionUpdate(n)
+      })
+
+      // Start load 2 (superseding load 1) before load 1 settles.
+      load1Active = false
+      const load2 = replaySessionHistory({
+        session,
+        cwd: testCwd,
+        supportsTerminalOutputMeta: false,
+        supportsPlanOperations: false,
+        assertActive: () => {},
+        sendUpdate: n => session.sendSessionUpdate(n)
+      })
+
+      releaseFirstGetEntries()
+      await assert.rejects(() => load1, /superseded/)
+
+      // Load 2's hold must still be active after load 1's finally ran.
+      emitLivePlan(proc, 'call_winner_live', {
+        kind: 'acp_plan',
+        type: 'items',
+        planId: 'winner-live',
+        entries: [liveEntry]
+      })
+      await tick()
+      assert.equal(
+        conn.updates.filter(u => u.update.sessionUpdate === 'plan').length,
+        0,
+        'load 1 finally must not clear load 2 hold'
+      )
+
+      releaseSecondGetEntries()
+      await load2
+      await tick()
+
+      assert.deepEqual(planUpdates(conn), [
+        { sessionUpdate: 'plan', entries: [oldEntry] },
+        { sessionUpdate: 'plan', entries: [liveEntry] }
+      ])
+    } finally {
+      session.dispose()
+    }
+  }
+
+  // (e) Pre-boundary live op rewritten before get_entries snapshot reconciles by toolCallId without draining stale A.
+  {
+    const proc = new FakePiRpcProcess()
+    const checklistA = {
+      kind: 'acp_plan',
+      type: 'items',
+      planId: 'rewrite-plan',
+      entries: [oldEntry]
+    }
+    const checklistB = {
+      kind: 'acp_plan',
+      type: 'items',
+      planId: 'rewrite-plan',
+      entries: [newEntry]
+    }
+    proc.entrySnapshot = {
+      entries: [makePlanEntry('e1', 'call_rewrite', checklistB)],
+      leafId: 'e1'
+    }
+    const conn = new FakeAgentSideConnection()
+    const session = new PiAcpSession({
+      sessionId: 's-legacy-rewrite',
+      cwd: testCwd,
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(conn),
+      supportsPlanOperations: false
+    })
+    const baseGetEntries = proc.getEntries.bind(proc)
+    proc.getEntries = async beforeResponseResolve => {
+      // Live tool_execution_end holds pre-rewrite checklist A before get_entries captures heldBoundary.
+      emitLivePlan(proc, 'call_rewrite', checklistA)
+      return baseGetEntries(beforeResponseResolve)
+    }
+
+    try {
+      await replaySessionHistory({
+        session,
+        cwd: testCwd,
+        supportsTerminalOutputMeta: false,
+        supportsPlanOperations: false,
+        assertActive: () => {},
+        sendUpdate: n => session.sendSessionUpdate(n)
+      })
+      await tick()
+
+      assert.deepEqual(
+        planUpdates(conn),
+        [{ sessionUpdate: 'plan', entries: [newEntry] }],
+        'replay must emit finalized rewritten checklist B without draining stale held checklist A'
+      )
+    } finally {
+      session.dispose()
+    }
   }
 })
 

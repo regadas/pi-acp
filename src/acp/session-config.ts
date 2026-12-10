@@ -19,7 +19,7 @@ export const MODEL_CONFIG_ID = 'model'
 export const THOUGHT_LEVEL_CONFIG_ID = 'thought_level'
 export const AUTOCOMPACT_CONFIG_ID = 'autocompact'
 
-export type SessionConfigQueryOptions = {
+type SessionConfigQueryOptions = {
   /** Include boolean config options (negotiated on v1, baseline on v2). */
   readonly includeBoolean?: boolean
 }
@@ -264,7 +264,7 @@ async function getModelState(
  * update behind one delivery queue, so mutation publications and event-driven
  * syncs share a single total order instead of racing on the raw connection.
  */
-export type SessionUpdateSink = {
+type SessionUpdateSink = {
   sendSessionUpdate(params: Parameters<AcpClient['sessionUpdate']>[0]): Promise<void>
 }
 

@@ -1,9 +1,9 @@
 import type { ToolCallContent } from '@agentclientprotocol/sdk/unstable'
 import { bashResultFields } from './bash.js'
 
-export type ToolResultImageBlock = { data: string; mimeType: string }
+type ToolResultImageBlock = { data: string; mimeType: string }
 
-export type ToolResultContentBlock = { type: 'text'; text: string } | ({ type: 'image' } & ToolResultImageBlock)
+type ToolResultContentBlock = { type: 'text'; text: string } | ({ type: 'image' } & ToolResultImageBlock)
 
 /** Image blocks from a pi tool result's content array, in source order. */
 export function toolResultImageBlocks(result: unknown): ToolResultImageBlock[] {

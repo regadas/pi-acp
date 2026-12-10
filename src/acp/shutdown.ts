@@ -3,7 +3,7 @@ type ShutdownTarget = {
   disposeAndWait(timeoutMs: number): Promise<void>
 }
 
-export type ShutdownCoordinator<T extends ShutdownTarget> = {
+type ShutdownCoordinator<T extends ShutdownTarget> = {
   /** Record the connection's current agent; `null` teardowns are ignored. */
   trackAgent(agent: T | null): void
   /** Run the final shutdown at most once, then exit. */

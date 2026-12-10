@@ -2,7 +2,7 @@ import type { SessionUpdate, ToolCallContent, ToolCallLocation, ToolKind } from 
 
 const MAX_FIELD_COMPARE_CHARS = 16_384
 
-export type ToolCallStatus = 'pending' | 'in_progress' | 'completed' | 'failed'
+type ToolCallStatus = 'pending' | 'in_progress' | 'completed' | 'failed'
 
 export type InitialToolCallParams = {
   toolCallId: string

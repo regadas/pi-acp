@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { PiAcpAgent } from '../../src/acp/agent.js'
+import { replaySessionHistory } from '../../src/acp/history-replay.js'
 import type { SessionStore } from '../../src/acp/session-store.js'
 import { PiAcpSession } from '../../src/acp/session.js'
+import { ACP_PLAN_TOOL_NAME } from '../../src/acp/translate/plans.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 
@@ -485,4 +487,135 @@ test('PiAcpAgent: history tool locations match live read/write navigation with g
     assert.deepEqual(replayCall.rawInput, args)
     session.dispose()
   }
+})
+
+test('replaySessionHistory closes unanswered bash call with terminal exit before replaying acp_plan reusing its toolCallId', async () => {
+  const planEntry = { content: 'Follow up', status: 'in_progress' as const, priority: 'high' as const }
+  const snapshot = chainToEntries([
+    {
+      type: 'message',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'toolCall', id: 'call_bash_plan', name: 'bash', arguments: { command: 'sleep 5' } }]
+      }
+    },
+    {
+      type: 'message',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'call_bash_plan',
+        toolName: ACP_PLAN_TOOL_NAME,
+        isError: false,
+        content: [{ type: 'text', text: 'Updated plan "plan" (1 entry).' }],
+        details: { kind: 'acp_plan', type: 'items', planId: 'plan', entries: [planEntry] }
+      }
+    }
+  ])
+
+  const runMode = async (opts: {
+    supportsDisplayTerminals: boolean
+    supportsTerminalOutputMeta: boolean
+    supportsPlanOperations: boolean
+  }) => {
+    const proc = new FakePiRpcProcess()
+    proc.entrySnapshot = snapshot
+    const conn = new FakeAgentSideConnection()
+    const session = new PiAcpSession({
+      sessionId: 's-bash-plan-reuse',
+      cwd: TEST_CWD,
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(conn),
+      supportsDisplayTerminals: opts.supportsDisplayTerminals,
+      supportsTerminalOutputMeta: opts.supportsTerminalOutputMeta,
+      supportsPlanOperations: opts.supportsPlanOperations
+    })
+    try {
+      await replaySessionHistory({
+        session,
+        cwd: TEST_CWD,
+        supportsDisplayTerminals: opts.supportsDisplayTerminals,
+        supportsTerminalOutputMeta: opts.supportsTerminalOutputMeta,
+        supportsPlanOperations: opts.supportsPlanOperations,
+        assertActive: () => {},
+        sendUpdate: n => session.sendSessionUpdate(n)
+      })
+      return conn.updates.map(u => JSON.parse(JSON.stringify(u.update)) as (typeof conn.updates)[number]['update'])
+    } finally {
+      session.dispose()
+    }
+  }
+
+  // ACP v2: terminal_update(exitStatus: {}) -> failed tool_call_update -> plan_update.
+  const v2Updates = await runMode({
+    supportsDisplayTerminals: true,
+    supportsTerminalOutputMeta: false,
+    supportsPlanOperations: true
+  })
+  const v2ExitIdx = v2Updates.findIndex(
+    u => u.sessionUpdate === 'terminal_update' && u.terminalId === 'call_bash_plan' && 'exitStatus' in u
+  )
+  const v2FailedIdx = v2Updates.findIndex(
+    u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'call_bash_plan' && u.status === 'failed'
+  )
+  const v2PlanIdx = v2Updates.findIndex(u => u.sessionUpdate === 'plan_update')
+  assert.ok(v2ExitIdx >= 0, 'v2 must emit terminal_update exit for unanswered bash call')
+  assert.ok(v2FailedIdx > v2ExitIdx, 'v2 failed bash card must follow terminal exit')
+  assert.ok(v2PlanIdx > v2FailedIdx, 'v2 plan_update must follow failed bash card')
+  const v2Exit = v2Updates[v2ExitIdx]!
+  assert.equal(v2Exit.sessionUpdate, 'terminal_update')
+  assert.deepEqual(v2Exit.exitStatus, {})
+  const v2Failed = v2Updates[v2FailedIdx]!
+  assert.equal(v2Failed.sessionUpdate, 'tool_call_update')
+  assert.deepEqual(v2Failed.content?.[0], { type: 'terminal', terminalId: 'call_bash_plan' })
+  assert.equal(v2Failed.content?.[1]?.type, 'content')
+  assert.equal(v2Failed.content?.[1]?.content.type, 'text')
+  assert.match(v2Failed.content?.[1]?.content.text ?? '', /No result was recorded/)
+  assert.deepEqual(v2Updates[v2PlanIdx], {
+    sessionUpdate: 'plan_update',
+    plan: { type: 'items', planId: 'plan', entries: [planEntry] }
+  })
+
+  // ACP v1 negotiated terminal meta: failed tool_call_update with _meta.terminal_exit -> legacy plan.
+  const v1MetaUpdates = await runMode({
+    supportsDisplayTerminals: false,
+    supportsTerminalOutputMeta: true,
+    supportsPlanOperations: false
+  })
+  const v1MetaFailedIdx = v1MetaUpdates.findIndex(
+    u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'call_bash_plan' && u.status === 'failed'
+  )
+  const v1MetaPlanIdx = v1MetaUpdates.findIndex(u => u.sessionUpdate === 'plan')
+  assert.ok(v1MetaFailedIdx >= 0, 'v1 negotiated meta must emit failed bash card')
+  assert.ok(v1MetaPlanIdx > v1MetaFailedIdx, 'v1 negotiated meta plan update must follow failed bash card')
+  const v1MetaFailed = v1MetaUpdates[v1MetaFailedIdx]!
+  assert.equal(v1MetaFailed.sessionUpdate, 'tool_call_update')
+  assert.deepEqual(v1MetaFailed._meta, {
+    terminal_exit: { terminal_id: 'call_bash_plan', exit_code: 1, signal: null }
+  })
+  assert.deepEqual(v1MetaFailed.content?.[0], { type: 'terminal', terminalId: 'call_bash_plan' })
+  assert.equal(v1MetaFailed.content?.[1]?.type, 'content')
+  assert.equal(v1MetaFailed.content?.[1]?.content.type, 'text')
+  assert.match(v1MetaFailed.content?.[1]?.content.text ?? '', /No result was recorded/)
+  assert.deepEqual(v1MetaUpdates[v1MetaPlanIdx], { sessionUpdate: 'plan', entries: [planEntry] })
+
+  // Generic ACP v1: failed tool_call_update with generic explanation content -> legacy plan.
+  const v1GenericUpdates = await runMode({
+    supportsDisplayTerminals: false,
+    supportsTerminalOutputMeta: false,
+    supportsPlanOperations: false
+  })
+  const v1GenericFailedIdx = v1GenericUpdates.findIndex(
+    u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'call_bash_plan' && u.status === 'failed'
+  )
+  const v1GenericPlanIdx = v1GenericUpdates.findIndex(u => u.sessionUpdate === 'plan')
+  assert.ok(v1GenericFailedIdx >= 0, 'generic v1 must emit failed bash card')
+  assert.ok(v1GenericPlanIdx > v1GenericFailedIdx, 'generic v1 plan update must follow failed bash card')
+  const v1GenericFailed = v1GenericUpdates[v1GenericFailedIdx]!
+  assert.equal(v1GenericFailed.sessionUpdate, 'tool_call_update')
+  assert.equal(v1GenericFailed._meta, undefined)
+  assert.equal(v1GenericFailed.content?.length, 1)
+  assert.equal(v1GenericFailed.content?.[0]?.type, 'content')
+  assert.equal(v1GenericFailed.content?.[0]?.content.type, 'text')
+  assert.match(v1GenericFailed.content?.[0]?.content.text ?? '', /No result was recorded/)
+  assert.deepEqual(v1GenericUpdates[v1GenericPlanIdx], { sessionUpdate: 'plan', entries: [planEntry] })
 })

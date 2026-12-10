@@ -47,7 +47,7 @@ export type ClientMcpNameValue = {
   readonly value: string
 }
 
-export type ClientMcpStdioServerSpec = {
+type ClientMcpStdioServerSpec = {
   readonly type: 'stdio'
   readonly name: string
   readonly command: string
@@ -55,14 +55,14 @@ export type ClientMcpStdioServerSpec = {
   readonly env: readonly ClientMcpNameValue[]
 }
 
-export type ClientMcpHttpServerSpec = {
+type ClientMcpHttpServerSpec = {
   readonly type: 'http'
   readonly name: string
   readonly url: string
   readonly headers: readonly ClientMcpNameValue[]
 }
 
-export type ClientMcpAcpServerSpec = {
+type ClientMcpAcpServerSpec = {
   readonly type: 'acp'
   readonly name: string
   readonly serverId: string

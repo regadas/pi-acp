@@ -64,7 +64,7 @@ export function bashResultFields(result: unknown): { stdout?: string; stderr?: s
 }
 
 /** stdout/stderr from `details`/top-level fields only (never content blocks). */
-export function bashDetailsText(result: unknown): string {
+function bashDetailsText(result: unknown): string {
   const { stdout, stderr } = bashResultFields(result)
   return [stdout, stderr].filter((part): part is string => typeof part === 'string' && part.length > 0).join('\n')
 }
@@ -115,7 +115,7 @@ function longestSuffixPrefixOverlap(previous: string, next: string): number {
 }
 
 /** Cumulative output coordinates pi reports alongside a truncated tail window. */
-export type BashOutputCoordinates = {
+type BashOutputCoordinates = {
   totalLines: number
   totalBytes: number
   outputLines: number
@@ -274,7 +274,7 @@ function bytePartialTail(next: BashOutputSnapshot, newBytes: number, suffix: str
   return window.subarray(start).toString('utf8') + suffix
 }
 
-export type BashOutputUpdate = { kind: 'append'; data: string } | { kind: 'replace'; data: string }
+type BashOutputUpdate = { kind: 'append'; data: string } | { kind: 'replace'; data: string }
 
 type BashOutputStep = { delta: string; discontinuous: boolean }
 

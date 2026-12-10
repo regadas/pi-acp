@@ -1,4 +1,5 @@
-import { sep } from 'node:path'
+import { realpath, stat } from 'node:fs/promises'
+import { dirname, parse, sep } from 'node:path'
 
 /**
  * Append path segments without lexical normalization. A lexical `join`
@@ -16,4 +17,33 @@ export function appendPathSegments(base: string, ...segments: string[]): string 
     path = trailing.test(path) ? path + segment : path + sep + segment
   }
   return path
+}
+
+/**
+ * Resolve a raw path physically without lexically collapsing `..` across
+ * symlinks beforehand. Walks POSIX paths on `/` and Windows paths on `[\\/]`.
+ */
+export async function resolvePhysicalPath(rawPath: string): Promise<string> {
+  const isWin32 = process.platform === 'win32'
+  const parentPattern = isWin32 ? /(?:^|[\\/])\.\.(?:[\\/]|$)/ : /(?:^|\/)\.\.(?:\/|$)/
+  if (!parentPattern.test(rawPath)) return realpath(rawPath)
+  const { root } = parse(rawPath)
+  let current = root || '.'
+  const separatorPattern = isWin32 ? /[\\/]+/ : /\/+/
+  for (const segment of rawPath.slice(root.length).split(separatorPattern)) {
+    if (!segment || segment === '.') continue
+    if (segment === '..') {
+      const resolved = await realpath(current)
+      const info = await stat(resolved)
+      if (!info.isDirectory()) {
+        const err = new Error(`ENOTDIR: not a directory, stat '${current}'`) as NodeJS.ErrnoException
+        err.code = 'ENOTDIR'
+        throw err
+      }
+      current = dirname(resolved)
+    } else {
+      current = appendPathSegments(current, segment)
+    }
+  }
+  return realpath(current)
 }

@@ -2,7 +2,7 @@ import { RequestError } from '@agentclientprotocol/sdk/unstable'
 import { realpathSync, statSync, type Stats } from 'node:fs'
 import { posix, resolve, win32 } from 'node:path'
 
-export type PathFlavor = 'posix' | 'win32'
+type PathFlavor = 'posix' | 'win32'
 
 const MAX_DISPLAY_PATH_LENGTH = 240
 
@@ -46,7 +46,7 @@ function physicalPath(path: string): string | null {
  * directories in `session/list` — and callers that pass an explicit flavor
  * fall back to deterministic lexical comparison.
  */
-export function resolveCwdForComparison(cwd: string, flavor?: PathFlavor): string {
+function resolveCwdForComparison(cwd: string, flavor?: PathFlavor): string {
   return normalizeCwdForComparison(flavor ? cwd : (physicalPath(cwd) ?? cwd), flavor)
 }
 
@@ -57,7 +57,7 @@ export function resolveCwdForComparison(cwd: string, flavor?: PathFlavor): strin
  * are not a reliable directory identity there. Null when stat cannot supply
  * one, in which case callers fall back to path comparison.
  */
-export function directoryIdentity(path: string): string | null {
+function directoryIdentity(path: string): string | null {
   try {
     const stats = statSync(path)
     if (!stats.isDirectory()) return null

@@ -17,7 +17,7 @@ export const WORKSPACE_INSTRUCTIONS_SECTION = 'acp_workspace_instructions'
 // cwd's own ancestor chain natively.
 const INSTRUCTION_FILE_CANDIDATES = ['AGENTS.override.md', 'AGENTS.md', 'AGENTS.MD', 'CLAUDE.md', 'CLAUDE.MD'] as const
 
-export type WorkspaceInstructionEntry = {
+type WorkspaceInstructionEntry = {
   root: string
   file: string | null
   content: string | null

@@ -51,10 +51,14 @@ function updatesFor(conn: FakeAgentSideConnection, toolCallId: string): ToolCall
 }
 
 const coalescingState = (session: PiAcpSession) =>
-  session as unknown as {
-    genericBashEmittedMeasure: Map<string, { native: boolean; bytes: number }>
-    genericBashSnapshots: Map<string, unknown>
-  }
+  (
+    session as unknown as {
+      bash: {
+        genericBashEmittedMeasure: Map<string, { native: boolean; bytes: number }>
+        genericBashSnapshots: Map<string, unknown>
+      }
+    }
+  ).bash
 
 test('PiAcpSession: generic bash updates below the growth threshold coalesce', async () => {
   const conn = new FakeAgentSideConnection()

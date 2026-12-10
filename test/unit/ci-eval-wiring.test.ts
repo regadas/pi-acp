@@ -30,7 +30,7 @@ test('CI and release gates run eval:acp after pi install and smoke, before publi
     '.github/workflows/github-release.yml'
   ]) {
     const text = readFileSync(join(repoRoot, workflow), 'utf8')
-    const install = text.indexOf('npm install --global @earendil-works/pi-coding-agent@1.7.0')
+    const install = text.indexOf('npm install --global @earendil-works/pi-coding-agent@1.8.0')
     const smoke = text.indexOf('npm run smoke')
     const evalStep = text.indexOf('npm run eval:acp')
     assert.ok(install >= 0, `${workflow} must install pinned pi`)
@@ -108,7 +108,7 @@ test('CI runs a Bun default-launch gate and the Windows wrapper tree-kill job', 
   // checkout.
   const build = bun.indexOf('npm run build')
   assert.ok(build >= 0, 'the bun job must build dist before smoke')
-  const install = bun.indexOf('npm install --global @earendil-works/pi-coding-agent@1.7.0')
+  const install = bun.indexOf('npm install --global @earendil-works/pi-coding-agent@1.8.0')
   assert.ok(install >= 0, 'the bun job must install the pinned pi')
   assert.ok(bun.indexOf('npm run smoke') > install, 'the bun job must smoke after installing pi')
   assert.ok(bun.indexOf('npm run smoke') > build, 'the bun job must smoke after building dist')
@@ -116,12 +116,24 @@ test('CI runs a Bun default-launch gate and the Windows wrapper tree-kill job', 
     bun.includes('PI_ACP_EVAL_REQUIRE_DIRECT=1 npm run eval:acp'),
     'the bun job must require the default-launch eval variant'
   )
-  const windows = job('windows', '')
+  const windows = job('windows', 'tck')
   assert.ok(
     windows.includes(
       'node --import tsx --test --test-name-pattern "Windows \\.cmd wrapper" test/unit/pi-rpc-process.test.ts test/unit/pi-version.test.ts'
     ),
     'the windows job must run the targeted .cmd wrapper tree-kill and version-probe tests'
+  )
+  assert.ok(
+    windows.includes(
+      'node --import tsx --test test/unit/pi-command.test.ts test/unit/acp-v2-diff.test.ts test/unit/plans.test.ts test/unit/session-cwd.test.ts'
+    ),
+    'the windows job must run the pure cross-platform path, diff, plan, and command unit tests'
+  )
+  assert.ok(
+    windows.includes(
+      "node --import tsx --test --test-name-pattern '^(normalizeClientMcpServers:|clientMcpServerSpecsEqual |resolvePiMcpServers )' test/unit/mcp-servers.test.ts"
+    ),
+    'the windows job must run the pure client MCP server normalization and resolution unit tests'
   )
 })
 

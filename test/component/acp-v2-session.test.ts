@@ -4884,3 +4884,106 @@ test('v2 session/fork returns sessionId, configOptions, and availableCommands, l
     ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = originalSpawn
   }
 })
+
+test('v2 session/delete completing while stored prompt parks on hasStoredSession rejects prompt cancelled without echo or respawn', async () => {
+  const sessionId = 'v2-delete-parked-validation'
+  const sessionFile = join(mkdtempSync(join(tmpdir(), 'pi-acp-v2-del-park-')), `${sessionId}.jsonl`)
+  writeFileSync(
+    sessionFile,
+    JSON.stringify({
+      type: 'session',
+      version: 3,
+      id: sessionId,
+      timestamp: '2026-01-01T00:00:00.000Z',
+      cwd: TEST_CWD
+    }) + '\n'
+  )
+
+  let spawnCount = 0
+  const proc = new FakePiRpcProcess()
+  proc.state = fakeState(sessionId, sessionFile)
+  proc.terminateOnDispose = true
+  const originalSpawn = PiRpcProcess.spawn
+  ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = async () => {
+    spawnCount += 1
+    proc.disposed = false
+    proc.terminated = false
+    return proc
+  }
+
+  let activeAgent: PiAcpAgent | null = null
+  const { conn, updates } = connectV2(agent => {
+    activeAgent = agent
+  })
+  try {
+    await initialize(conn)
+    await withTimeout(conn.agent.request(v2.methods.agent.session.new, { cwd: TEST_CWD }), 'session/new')
+    await withTimeout(conn.agent.request(v2.methods.agent.session.close, { sessionId }), 'session/close')
+
+    assert.ok(activeAgent, 'agent attached')
+    const agent = activeAgent as PiAcpAgent
+    assert.equal(agent.hasLiveSession(sessionId), false, 'session is stored-but-not-live')
+
+    let hasStoredEntered!: () => void
+    const hasStoredEnteredPromise = new Promise<void>(resolve => {
+      hasStoredEntered = resolve
+    })
+    let releaseHasStored!: () => void
+    const hasStoredGate = new Promise<void>(resolve => {
+      releaseHasStored = resolve
+    })
+    ;(agent as unknown as { hasStoredSession: (id: string) => Promise<boolean> }).hasStoredSession = async id => {
+      assert.equal(id, sessionId)
+      hasStoredEntered()
+      await hasStoredGate
+      return true
+    }
+
+    const updatesBefore = updates.length
+    const spawnsBefore = spawnCount
+    const promptsBefore = proc.prompts.length
+
+    const prompt = conn.agent.request(v2.methods.agent.session.prompt, {
+      sessionId,
+      prompt: [{ type: 'text', text: 'parked while deleting' }]
+    })
+    await withTimeout(hasStoredEnteredPromise, 'hasStoredSession entered')
+
+    // Full session/delete completes and acknowledges while validation is still parked.
+    assert.deepEqual(
+      await withTimeout(
+        conn.agent.request(v2.methods.agent.session.delete, { sessionId }),
+        'session/delete while parked'
+      ),
+      {}
+    )
+
+    releaseHasStored()
+    await assert.rejects(
+      () => withTimeout(prompt, 'parked prompt after delete'),
+      (err: unknown) => {
+        assert.equal((err as { code?: number }).code, -32800)
+        return true
+      }
+    )
+
+    await new Promise(resolve => setTimeout(resolve, 25))
+    const newUpdates = updates.slice(updatesBefore)
+    assert.equal(
+      newUpdates.filter(update => update.update.sessionUpdate === 'user_message').length,
+      0,
+      'no user_message echo for prompt cancelled by delete during validation'
+    )
+    assert.equal(
+      newUpdates.filter(update => update.update.sessionUpdate === 'state_update').length,
+      0,
+      'no state_update for prompt cancelled by delete during validation'
+    )
+    assert.equal(spawnCount, spawnsBefore, 'no session respawn after delete')
+    assert.equal(proc.prompts.length, promptsBefore, 'no prompt dispatched to pi')
+    assert.equal(agent.hasLiveSession(sessionId), false, 'session remains not live')
+  } finally {
+    conn.close()
+    ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = originalSpawn
+  }
+})

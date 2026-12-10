@@ -350,6 +350,22 @@ export class SessionManager {
     return session && !session.isUnavailable() ? session : undefined
   }
 
+  /** Whether any previously retired child for this session has not exited yet. */
+  hasRetiringSession(sessionId: string): boolean {
+    return (this.retiring.get(sessionId)?.size ?? 0) > 0
+  }
+
+  /** Resolves once every currently retiring child for this session has terminated. */
+  async whenSessionRetired(sessionId: string): Promise<void> {
+    const awaited = new Set<PiRpcProcess>()
+    while (true) {
+      const pending = [...(this.retiring.get(sessionId) ?? [])].filter(proc => !awaited.has(proc))
+      if (!pending.length) return
+      for (const proc of pending) awaited.add(proc)
+      await Promise.allSettled(pending.map(proc => proc.whenTerminated()))
+    }
+  }
+
   /** Get a registered, usable session if it exists (no throw). */
   maybeGet(sessionId: string): PiAcpSession | undefined {
     const session = this.sessions.get(sessionId)

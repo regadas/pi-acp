@@ -6,7 +6,7 @@
  * abandoned branch and must not be replayed.
  */
 
-export type PiSessionEntry = {
+type PiSessionEntry = {
   type: string
   id: string
   parentId: string | null

@@ -2,7 +2,7 @@ import { accessSync, closeSync, constants as fsConstants, openSync, readSync, re
 import { platform as hostPlatform } from 'node:os'
 import { posix, win32 } from 'node:path'
 
-export function defaultPiCommand(platform = hostPlatform()): string {
+function defaultPiCommand(platform = hostPlatform()): string {
   return platform === 'win32' ? 'pi.cmd' : 'pi'
 }
 
@@ -118,7 +118,7 @@ export function isBunRunnableEntry(path: string): boolean {
  * a different version per workspace. A shebang-less non-JavaScript executable
  * is treated as the concrete entry.
  */
-export function isWrapperCapableScript(path: string): boolean {
+function isWrapperCapableScript(path: string): boolean {
   return isJavaScriptEntry(path) || readShebangLine(path) !== null
 }
 
