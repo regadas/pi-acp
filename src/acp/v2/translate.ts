@@ -53,6 +53,8 @@ export function isTransparentUpdate(update: AcpSessionUpdate): boolean {
     kind === 'compaction_update' ||
     kind === 'compaction_summary_chunk' ||
     kind === 'notice' ||
+    kind === 'plan_update' ||
+    kind === 'plan_removed' ||
     kind === 'terminal_update' ||
     kind === 'terminal_output_chunk'
   )
@@ -102,6 +104,8 @@ export function toV2SessionUpdate(
     case 'terminal_update':
     case 'terminal_output_chunk':
       return update
+    case 'plan_update':
+    case 'plan_removed':
     case 'session_info_update':
     case 'usage_update':
     case 'compaction_update':
@@ -211,6 +215,7 @@ export function v1InitializeRequest(params: v2.InitializeRequest): InitializeReq
     clientInfo: params.info,
     clientCapabilities: {
       ...(elicitation?.form != null ? { elicitation: { form: elicitation.form } } : {}),
+      plan: {},
       session: { compaction: {}, notices: {}, configOptions: { boolean: {} } },
       subagents: {}
     }

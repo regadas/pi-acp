@@ -42,6 +42,7 @@ import {
 } from './translate/bash.js'
 import { translateCustomMessageContent, type TranslatedUserBlock } from './translate/pi-messages.js'
 import { toolResultImageBlocks, toolResultToolCallContent } from './translate/pi-tools.js'
+import { ACP_PLAN_TOOL_NAME, acpPlanUpdateFromDetails } from './translate/plans.js'
 import {
   collectSubagentChildren,
   decodeSubagentSnapshotWidget,
@@ -353,6 +354,11 @@ export class PiAcpSession {
   // The unstable `subagents` client capability gates every subagent_update /
   // session_message emission for pi-subagents child sessions.
   private readonly supportsSubagentUpdates: boolean
+  // Negotiated v1 `clientCapabilities.plan` (baseline on v2).
+  private readonly supportsPlanOperations: boolean
+  // Plan ID currently occupying the legacy v1 singleton `plan` checklist slot.
+  private activeLegacyPlanId: string | null = null
+  private legacyPlanEpoch = 0
   // Negotiated v1 `clientCapabilities.session.compaction`, `.notices`, and `.configOptions.boolean`.
   private readonly supportsCompactionUpdates: boolean
   private readonly supportsNotices: boolean
@@ -444,6 +450,7 @@ export class PiAcpSession {
   private fileMutationToolCallIds = new Set<string>()
   private bashToolCallIds = new Set<string>()
   private subagentToolCallIds = new Set<string>()
+  private planToolCallIds = new Set<string>()
   private bashOutputSnapshots = new Map<string, BashOutputSnapshot>()
   private v2TerminalCommands = new Map<string, string | undefined>()
   // Last emitted in_progress measure per generic bash tool call, with its kind:
@@ -489,6 +496,7 @@ export class PiAcpSession {
     supportsTerminalOutputMeta?: boolean
     supportsDisplayTerminals?: boolean
     supportsSubagentUpdates?: boolean
+    supportsPlanOperations?: boolean
     supportsCompactionUpdates?: boolean
     supportsNotices?: boolean
     supportsBooleanConfigOptions?: boolean
@@ -515,6 +523,7 @@ export class PiAcpSession {
     this.supportsTerminalOutputMeta = opts.supportsTerminalOutputMeta ?? false
     this.supportsDisplayTerminals = opts.supportsDisplayTerminals ?? false
     this.supportsSubagentUpdates = opts.supportsSubagentUpdates ?? false
+    this.supportsPlanOperations = opts.supportsPlanOperations ?? false
     this.supportsCompactionUpdates = opts.supportsCompactionUpdates ?? false
     this.supportsNotices = opts.supportsNotices ?? false
     this.supportsBooleanConfigOptions = opts.supportsBooleanConfigOptions ?? false
@@ -766,6 +775,16 @@ export class PiAcpSession {
       ).catch(() => {})
     }
     return usage
+  }
+
+  currentLegacyPlanEpoch(): number {
+    return this.legacyPlanEpoch
+  }
+
+  seedActiveLegacyPlanId(planId: string | null, expectedEpoch: number): void {
+    if (this.legacyPlanEpoch === expectedEpoch) {
+      this.activeLegacyPlanId = planId
+    }
   }
 
   currentCustomMessageSequence(): number {
@@ -2356,6 +2375,7 @@ export class PiAcpSession {
     this.fileMutationToolCallIds.delete(toolCallId)
     this.bashToolCallIds.delete(toolCallId)
     this.subagentToolCallIds.delete(toolCallId)
+    this.planToolCallIds.delete(toolCallId)
     this.bashOutputSnapshots.delete(toolCallId)
     this.v2TerminalCommands.delete(toolCallId)
     this.genericBashEmittedMeasure.delete(toolCallId)
@@ -2391,6 +2411,7 @@ export class PiAcpSession {
     this.fileMutationToolCallIds.clear()
     this.bashToolCallIds.clear()
     this.subagentToolCallIds.clear()
+    this.planToolCallIds.clear()
     this.bashOutputSnapshots.clear()
     this.v2TerminalCommands.clear()
     this.genericBashEmittedMeasure.clear()
@@ -2992,16 +3013,45 @@ export class PiAcpSession {
 
           if (ame.type === 'toolcall_start') {
             if (!explicitId) break
-            const name =
+            const startName =
               typeof ame.toolName === 'string' ? ame.toolName : typeof whole?.name === 'string' ? whole.name : null
+            if (startName === ACP_PLAN_TOOL_NAME || this.planToolCallIds.has(explicitId)) {
+              this.planToolCallIds.add(explicitId)
+              if (bufferedBefore?.id === explicitId) {
+                this.streamedToolCalls.delete(contentIndex)
+              }
+              break
+            }
             this.streamedToolCalls.set(contentIndex, {
               id: explicitId,
-              name,
+              name: startName,
               argumentsText: ''
             })
           }
           const buffered = this.streamedToolCalls.get(contentIndex)
           const matchedBuffer = buffered && (!explicitId || buffered.id === explicitId) ? buffered : undefined
+
+          const explicitName =
+            typeof whole?.name === 'string' ? whole.name : typeof ame.toolName === 'string' ? ame.toolName : undefined
+          if (
+            explicitName === ACP_PLAN_TOOL_NAME &&
+            !explicitId &&
+            matchedBuffer &&
+            matchedBuffer.name !== ACP_PLAN_TOOL_NAME
+          ) {
+            break
+          }
+          const name = explicitName ?? matchedBuffer?.name
+          const toolName = String(whole?.name ?? ame.toolName ?? matchedBuffer?.name ?? 'tool')
+
+          if (toolCallId && (toolName === ACP_PLAN_TOOL_NAME || this.planToolCallIds.has(toolCallId))) {
+            this.planToolCallIds.add(toolCallId)
+            if (buffered?.id === toolCallId) {
+              this.streamedToolCalls.delete(contentIndex)
+            }
+            break
+          }
+
           if (ame.type === 'toolcall_delta' && matchedBuffer) {
             const delta =
               typeof ame.argumentsDelta === 'string'
@@ -3013,14 +3063,6 @@ export class PiAcpSession {
                     : ''
             matchedBuffer.argumentsText += delta
           }
-
-          const name =
-            typeof whole?.name === 'string'
-              ? whole.name
-              : typeof ame.toolName === 'string'
-                ? ame.toolName
-                : matchedBuffer?.name
-          const toolName = String(whole?.name ?? ame.toolName ?? matchedBuffer?.name ?? 'tool')
 
           if (toolCallId) {
             if (toolName === 'subagent') this.subagentToolCallIds.add(toolCallId)
@@ -3164,6 +3206,11 @@ export class PiAcpSession {
         const args = ev.args
         let line: number | undefined
 
+        if (toolName === ACP_PLAN_TOOL_NAME || this.planToolCallIds.has(toolCallId)) {
+          this.planToolCallIds.add(toolCallId)
+          break
+        }
+
         if (toolName === 'subagent') this.subagentToolCallIds.add(toolCallId)
 
         if (isBashTool(toolName)) {
@@ -3227,6 +3274,10 @@ export class PiAcpSession {
       case 'tool_execution_update': {
         const toolCallId = String(ev.toolCallId ?? '')
         if (!toolCallId) break
+        if (this.planToolCallIds.has(toolCallId) || stringProp(ev, 'toolName') === ACP_PLAN_TOOL_NAME) {
+          this.planToolCallIds.add(toolCallId)
+          break
+        }
         if (!this.ensureToolCallStarted(toolCallId, stringProp(ev, 'toolName'), ev.args)) break
 
         const partial = ev.partialResult
@@ -3261,6 +3312,34 @@ export class PiAcpSession {
       case 'tool_execution_end': {
         const toolCallId = String(ev.toolCallId ?? '')
         if (!toolCallId) break
+
+        if (this.planToolCallIds.has(toolCallId) || stringProp(ev, 'toolName') === ACP_PLAN_TOOL_NAME) {
+          const alreadySettled = this.settledToolCallIds.has(toolCallId)
+          if (this.currentToolCalls.has(toolCallId)) {
+            this.emitToolCallDelta(toolCallId, { status: ev.isError ? 'failed' : 'completed' })
+          }
+          this.cleanupToolCall(toolCallId)
+          if (!alreadySettled && !ev.isError) {
+            const planResult = acpPlanUpdateFromDetails(
+              (ev.result as { details?: unknown } | null | undefined)?.details,
+              {
+                cwd: this.cwd,
+                supportsPlanOperations: this.supportsPlanOperations,
+                activeLegacyPlanId: this.activeLegacyPlanId
+              }
+            )
+            if (
+              !this.supportsPlanOperations &&
+              (planResult.nextActiveLegacyPlanId !== this.activeLegacyPlanId ||
+                planResult.update?.sessionUpdate === 'plan')
+            ) {
+              this.activeLegacyPlanId = planResult.nextActiveLegacyPlanId
+              this.legacyPlanEpoch++
+            }
+            if (planResult.update) this.emit(planResult.update)
+          }
+          break
+        }
 
         if (!this.ensureToolCallStarted(toolCallId, stringProp(ev, 'toolName'), ev.args)) break
 

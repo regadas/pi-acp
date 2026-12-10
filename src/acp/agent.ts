@@ -224,7 +224,8 @@ export class PiAcpAgent {
   // Negotiated at initialize: the unstable `subagents` capability gates ACP
   // child-session announcements for pi-subagents activity.
   private supportsSubagentUpdates = false
-  // Negotiated at initialize: `clientCapabilities.session.compaction`, `.notices`, and `.configOptions.boolean`.
+  // Negotiated at initialize: `clientCapabilities.plan` and `session.{compaction,notices,configOptions.boolean}`.
+  private supportsPlanOperations = false
   private supportsCompactionUpdates = false
   private supportsNotices = false
   private supportsBooleanConfigOptions = false
@@ -1038,6 +1039,7 @@ export class PiAcpAgent {
       | {
           auth?: { terminal?: unknown } | null
           elicitation?: { form?: unknown } | null
+          plan?: unknown | null
           session?: {
             compaction?: unknown | null
             notices?: unknown | null
@@ -1052,6 +1054,7 @@ export class PiAcpAgent {
     this.supportsElicitationForm = clientCapabilities?.elicitation?.form != null
     // `subagents` advertises itself with any non-null value (including `{}`).
     this.supportsSubagentUpdates = clientCapabilities?.subagents != null
+    this.supportsPlanOperations = isPlainObject(clientCapabilities?.plan)
     this.supportsCompactionUpdates = isPlainObject(clientCapabilities?.session?.compaction)
     this.supportsNotices = isPlainObject(clientCapabilities?.session?.notices)
     this.supportsBooleanConfigOptions = isPlainObject(clientCapabilities?.session?.configOptions?.boolean)
@@ -1107,6 +1110,7 @@ export class PiAcpAgent {
       supportsTerminalOutputMeta: this.supportsTerminalOutputMeta,
       supportsDisplayTerminals: this.supportsDisplayTerminals,
       supportsSubagentUpdates: this.supportsSubagentUpdates,
+      supportsPlanOperations: this.supportsPlanOperations,
       supportsCompactionUpdates: this.supportsCompactionUpdates,
       supportsNotices: this.supportsNotices,
       supportsBooleanConfigOptions: this.supportsBooleanConfigOptions,
@@ -1795,6 +1799,7 @@ export class PiAcpAgent {
             cwd,
             supportsTerminalOutputMeta: this.supportsTerminalOutputMeta,
             supportsDisplayTerminals: this.supportsDisplayTerminals,
+            supportsPlanOperations: this.supportsPlanOperations,
             assertActive: () => this.assertLoadActive(params.sessionId, generation),
             sendUpdate: update => this.sendLoadUpdate(session!, generation, update),
             consumeBufferedLiveUpdates: opts?.consumeBufferedLiveUpdates

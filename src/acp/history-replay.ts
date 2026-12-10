@@ -9,6 +9,7 @@ import {
   translateUserContent
 } from './translate/pi-messages.js'
 import { toolResultImageBlocks, toolResultToolCallContent } from './translate/pi-tools.js'
+import { ACP_PLAN_TOOL_NAME, acpPlanUpdateFromDetails } from './translate/plans.js'
 import { PiSessionEntriesError, walkActiveEntryBranch } from './translate/entry-walk.js'
 import { toToolCallLocations, toToolKind } from './translate/tool-calls.js'
 import {
@@ -29,6 +30,7 @@ type ReplayOptions = {
   cwd: string
   supportsTerminalOutputMeta: boolean
   supportsDisplayTerminals?: boolean
+  supportsPlanOperations?: boolean
   assertActive(): void
   sendUpdate(update: AcpSessionNotification): Promise<void>
   consumeBufferedLiveUpdates?: (updates: readonly AcpSessionUpdate[]) => boolean
@@ -53,6 +55,7 @@ export async function replaySessionHistory({
   cwd,
   supportsTerminalOutputMeta,
   supportsDisplayTerminals = false,
+  supportsPlanOperations = false,
   assertActive,
   sendUpdate,
   consumeBufferedLiveUpdates
@@ -85,6 +88,7 @@ export async function replaySessionHistory({
   // custom-message sequence at the exact get_entries response boundary so
   // events written after that response cannot be mistaken for entries in
   // its snapshot.
+  const legacyPlanEpoch = session.currentLegacyPlanEpoch()
   let customMessageBoundary = session.currentCustomMessageSequence()
   const stopCapture = session.capturePublishedCustomMessagesForLoad()
   let entryData: unknown
@@ -146,6 +150,19 @@ export async function replaySessionHistory({
   // Assistant tool calls that never see a durable toolResult on the
   // branch; closed as failed after the walk (see below).
   const openToolCalls = new Map<string, { isBash: boolean }>()
+  const suppressedPlanToolCallIds = new Set<string>()
+  const preindexedPlanToolCallIds = new Set<string>()
+  const seenResultIds = new Set<string>()
+  for (const { message: m } of records) {
+    if (m?.role === 'toolResult' && typeof m.toolCallId === 'string' && m.toolCallId) {
+      if (seenResultIds.has(m.toolCallId)) continue
+      seenResultIds.add(m.toolCallId)
+      if (m.toolName === ACP_PLAN_TOOL_NAME) {
+        preindexedPlanToolCallIds.add(m.toolCallId)
+      }
+    }
+  }
+  let activeLegacyPlanId: string | null = null
 
   for (const [index, { entryId, message: m }] of records.entries()) {
     const published = skippedCustomMessages.get(index)
@@ -207,9 +224,6 @@ export async function replaySessionHistory({
         if (replayedToolCallIds.has(block.toolCallId) || settledToolCallIds.has(block.toolCallId)) {
           continue
         }
-        replayedToolCallIds.add(block.toolCallId)
-        const isBash = isBashTool(block.toolName)
-        openToolCalls.set(block.toolCallId, { isBash })
         // The translator's display fallback is not a canonical backend name.
         const source = (
           Array.isArray(m.content)
@@ -219,6 +233,18 @@ export async function replaySessionHistory({
               })
             : undefined
         ) as { name?: unknown } | undefined
+        const explicitName = typeof source?.name === 'string' && source.name ? source.name : undefined
+        if (
+          block.toolName === ACP_PLAN_TOOL_NAME ||
+          (!explicitName && preindexedPlanToolCallIds.has(block.toolCallId))
+        ) {
+          replayedToolCallIds.add(block.toolCallId)
+          suppressedPlanToolCallIds.add(block.toolCallId)
+          continue
+        }
+        replayedToolCallIds.add(block.toolCallId)
+        const isBash = isBashTool(block.toolName)
+        openToolCalls.set(block.toolCallId, { isBash })
         const locations = toToolCallLocations(block.toolName, block.rawInput, cwd)
         const cmd = isBash ? bashCommand(block.rawInput) : undefined
         if (isBash) await emitReplayTerminalStart(block.toolCallId, cmd)
@@ -227,7 +253,7 @@ export async function replaySessionHistory({
           update: {
             sessionUpdate: 'tool_call',
             toolCallId: block.toolCallId,
-            ...(typeof source?.name === 'string' && source.name ? { name: source.name } : {}),
+            ...(explicitName ? { name: explicitName } : {}),
             title: isBash ? (cmd ?? block.toolName) : block.toolName,
             kind: isBash ? 'execute' : toToolKind(block.toolName),
             status: 'pending',
@@ -265,7 +291,39 @@ export async function replaySessionHistory({
       const alreadyReplayed = replayedToolCallIds.has(toolCallId)
       replayedToolCallIds.add(toolCallId)
       settledToolCallIds.add(toolCallId)
-      openToolCalls.delete(toolCallId)
+      const wasOpen = openToolCalls.delete(toolCallId)
+
+      if (toolName === ACP_PLAN_TOOL_NAME || suppressedPlanToolCallIds.has(toolCallId)) {
+        suppressedPlanToolCallIds.delete(toolCallId)
+        if (wasOpen) {
+          await emitReplayed({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId,
+              status: isError ? 'failed' : 'completed'
+            }
+          })
+        }
+        if (!isError) {
+          const planResult = acpPlanUpdateFromDetails(m.details, {
+            cwd,
+            supportsPlanOperations,
+            activeLegacyPlanId
+          })
+          activeLegacyPlanId = planResult.nextActiveLegacyPlanId
+          if (planResult.update) {
+            await emitReplayed({
+              sessionId: session.sessionId,
+              update:
+                planResult.update.sessionUpdate === 'agent_message_chunk'
+                  ? ofEntry(entryId, planResult.update)
+                  : planResult.update
+            })
+          }
+        }
+        continue
+      }
 
       if (isBashTool(toolName)) {
         const cmd = bashCommand(m)
@@ -437,6 +495,8 @@ export async function replaySessionHistory({
       continue
     }
   }
+
+  session.seedActiveLegacyPlanId(activeLegacyPlanId, legacyPlanEpoch)
 
   // A durable history that ends mid-call has no result to replay; close
   // such calls as failed so clients do not leave them indefinitely pending.

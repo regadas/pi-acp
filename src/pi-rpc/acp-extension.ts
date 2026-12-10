@@ -31,9 +31,16 @@ import {
   type PiMcpServerEntry,
   type PiMcpStdioServerConfig
 } from './client-mcp-servers.js'
+import {
+  ACP_PLAN_TOOL_NAME,
+  ACP_PLAN_TOOL_PARAMETERS,
+  formatAcpPlanSummary,
+  validateAcpPlanInput
+} from '../acp/translate/plans.js'
 
 // Public Pi extension surface only; Pi is supplied by the user's installation.
 type Context = {
+  cwd?: string
   mode?: string
   isIdle(): boolean
   hasPendingMessages(): boolean
@@ -91,7 +98,7 @@ type Pi = {
     parameters: object
     execute(
       id: string,
-      params: { runIds?: unknown },
+      params: Record<string, unknown>,
       signal: unknown,
       onUpdate: unknown,
       ctx: Context
@@ -1448,6 +1455,24 @@ export default function acpExtension(pi: Pi): void {
           }
         ],
         details: { runIds: ids }
+      }
+    }
+  })
+  pi.registerTool({
+    name: ACP_PLAN_TOOL_NAME,
+    label: 'Update ACP execution plan',
+    description:
+      'Display, update, or remove an execution plan in the ACP client UI. ' +
+      'Use type "items" with the full checklist of entries (each replaces the plan whole; empty entries removes it), ' +
+      'type "markdown" with full Markdown content and optional file path, or type "remove" to dismiss a plan. ' +
+      'planId defaults to "plan"; use distinct IDs to maintain separate plans.',
+    parameters: ACP_PLAN_TOOL_PARAMETERS,
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const baseCwd = typeof ctx?.cwd === 'string' && ctx.cwd ? ctx.cwd : process.cwd()
+      const details = validateAcpPlanInput(params, baseCwd)
+      return {
+        content: [{ type: 'text', text: formatAcpPlanSummary(details) }],
+        details
       }
     }
   })

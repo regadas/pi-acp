@@ -36,6 +36,8 @@ type SessionCreateParams = {
   supportsDisplayTerminals?: boolean
   /** Client negotiated the unstable `subagents` capability (ACP child sessions). */
   supportsSubagentUpdates?: boolean
+  /** Client negotiated `clientCapabilities.plan` (`plan_update` / `plan_removed`, baseline on v2). */
+  supportsPlanOperations?: boolean
   /** Client negotiated `clientCapabilities.session.compaction`. */
   supportsCompactionUpdates?: boolean
   /** Client negotiated `clientCapabilities.session.notices`. */
@@ -709,6 +711,7 @@ export class SessionManager {
       supportsTerminalOutputMeta: params.supportsTerminalOutputMeta,
       supportsDisplayTerminals: params.supportsDisplayTerminals,
       supportsSubagentUpdates: params.supportsSubagentUpdates,
+      supportsPlanOperations: params.supportsPlanOperations,
       supportsCompactionUpdates: params.supportsCompactionUpdates,
       supportsNotices: params.supportsNotices,
       supportsBooleanConfigOptions: params.supportsBooleanConfigOptions,

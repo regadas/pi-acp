@@ -18,10 +18,10 @@ import {
   v1SetSessionConfigOptionRequest
 } from '../../src/acp/v2/translate.js'
 
-test('v1InitializeRequest: a v2 initialize forwards baseline subagents, compaction, notices, and boolean config capabilities as opted in', () => {
-  // Empty capabilities (and none at all): subagents, compaction, notices, and
-  // boolean config options are baseline v2, so the forwarded v1 request opts
-  // the engine in on every v2 connection.
+test('v1InitializeRequest: a v2 initialize forwards baseline subagents, plan, compaction, notices, and boolean config capabilities as opted in', () => {
+  // Empty capabilities (and none at all): subagents, plan, compaction, notices,
+  // and boolean config options are baseline v2, so the forwarded v1 request
+  // opts the engine in on every v2 connection.
   for (const capabilities of [{} as const, undefined]) {
     assert.deepEqual(
       v1InitializeRequest({ protocolVersion: 2, info: { name: 'v2-client', version: '0.0.0' }, capabilities }),
@@ -29,6 +29,7 @@ test('v1InitializeRequest: a v2 initialize forwards baseline subagents, compacti
         protocolVersion: 1,
         clientInfo: { name: 'v2-client', version: '0.0.0' },
         clientCapabilities: {
+          plan: {},
           session: { compaction: {}, notices: {}, configOptions: { boolean: {} } },
           subagents: {}
         }
@@ -48,6 +49,7 @@ test('v1InitializeRequest: a v2 initialize forwards baseline subagents, compacti
       clientInfo: { name: 'v2-client', version: '0.0.0' },
       clientCapabilities: {
         elicitation: { form: {} },
+        plan: {},
         session: { compaction: {}, notices: {}, configOptions: { boolean: {} } },
         subagents: {}
       }
