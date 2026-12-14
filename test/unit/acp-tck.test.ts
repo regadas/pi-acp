@@ -66,7 +66,7 @@ test('CI runs the pinned TCK as a diagnostics job that tolerates verdict exits a
     'the tck job must pin setup-uv to the verified v10.4.0 commit SHA'
   )
   assert.ok(
-    job.includes('npm install --global @earendil-works/pi-coding-agent@1.8.0'),
+    job.includes('npm install --global @earendil-works/pi-coding-agent@1.10.0'),
     'the tck job must install the pinned pi'
   )
   assert.ok(job.includes('PI_ACP_TCK_DIR'), 'the tck job must point the runner at its checkout')
