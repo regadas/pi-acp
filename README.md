@@ -10,7 +10,7 @@ The adapter is a translator with no opinions: it doesn't rewrite your system pro
 
 ### 1. Install and configure pi
 
-You need **Node.js 22.19.0 or newer** and **pi 1.2.0 or newer** on your `PATH`. Bun is optional.
+You need **Node.js 24.0.0 or newer** and **pi 1.2.0 or newer** on your `PATH`. Bun is optional.
 
 ```bash
 npm install -g @earendil-works/pi-coding-agent

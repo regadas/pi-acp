@@ -85,7 +85,7 @@ Make sure pi is installed
 npm install -g @earendil-works/pi-coding-agent
 ```
 
-- Node.js >= 22.19.0
+- Node.js >= 24.0.0
 - Optional: `bun` on your `PATH`. When it is available, the adapter replaces its Node process in place with `execve` (the client keeps the PID, stdio and signal handling it launched), and default direct-JavaScript `pi` installs (npm symlinks to a Node- or Bun-shebang `.js` entry) also run under Bun. It stays on Node when `bun` is missing or `process.execve` is unavailable; an `execve` failure itself (e.g. an unusable `bun` binary) aborts the launch instead of falling back to Node, and a `bun` that starts but crashes is not retried on Node. Explicit `PI_ACP_PI_COMMAND` overrides, shell launchers (including the managed `~/.pi/agent/bin/pi`), standalone binaries, interpreter-flag or unrecognized shebang entries, and Windows always launch unchanged
 - pi >= 1.2.0 installed and available on your `PATH` (the adapter runs the `pi` executable; 1.2.0 is the first version that delivers prompt sections on extension-triggered runs). The async-subagent completion integration is tested against the `nicobailon/pi-subagents` git-main checkout at `29284cd943c0c7ee852593c6e02d2a60febf6ba4` (entry `./index.ts`); its pi 1.1.0-era receipt predates the 1.2.0 floor, and the real-pi ACP eval bridge passes on Pi 1.2.0 and 1.3.0. Other pi-subagents versions are not claimed compatible. Completion notices without structured run IDs are rejected with an explicit error
 - Configure `pi` separately for your model providers/API keys
