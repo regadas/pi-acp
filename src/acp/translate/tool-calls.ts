@@ -1,6 +1,8 @@
 import type { ToolCallLocation, ToolKind } from '@agentclientprotocol/sdk/unstable'
 import { lstatSync, statSync } from 'node:fs'
-import { isAbsolute, resolve as resolvePath } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve as resolvePath } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { hasControlChar } from '../paths.js'
 
 export function findUniqueLineNumber(text: string, needle: string): number | undefined {
@@ -27,23 +29,35 @@ export function getToolPath(args: unknown): string | undefined {
 }
 
 /**
- * Resolve a tool-supplied path against `cwd`, rejecting blank strings, NUL or
- * control characters, and anything that fails to resolve to an absolute path.
+ * Resolve a tool-supplied path against `cwd` (expanding `~` and `file://` URLs
+ * to match pi's path normalization), rejecting blank strings, NUL or control
+ * characters, and anything that fails to resolve to an absolute path.
  */
 export function resolveValidToolPath(rawPath: string | undefined, cwd: string): string | undefined {
   if (!rawPath || !rawPath.trim() || hasControlChar(rawPath)) return undefined
   if (hasControlChar(cwd)) return undefined
   try {
-    const resolvedPath = isAbsolute(rawPath) ? rawPath : resolvePath(cwd, rawPath)
+    let normalized = rawPath
+    if (rawPath === '~' || rawPath.startsWith('~/') || (process.platform === 'win32' && rawPath.startsWith('~\\'))) {
+      const home = homedir()
+      if (!home || !isAbsolute(home) || hasControlChar(home)) return undefined
+      normalized = rawPath === '~' ? home : join(home, rawPath.slice(2))
+    } else if (/^file:\/\//.test(rawPath)) {
+      const url = new URL(rawPath)
+      if (url.hostname && url.hostname.toLowerCase() !== 'localhost') return undefined
+      normalized = fileURLToPath(url)
+    }
+    if (!normalized || !normalized.trim() || hasControlChar(normalized)) return undefined
+    const resolvedPath = isAbsolute(normalized) ? normalized : resolvePath(cwd, normalized)
     return resolvedPath && isAbsolute(resolvedPath) && !hasControlChar(resolvedPath) ? resolvedPath : undefined
   } catch {
     return undefined
   }
 }
 
-/** Valid ACP 1-based line number (safe positive integer), else undefined. */
+/** Valid ACP 1-based uint32 line number, else undefined. */
 export function validLocationLine(line: unknown): number | undefined {
-  return typeof line === 'number' && Number.isSafeInteger(line) && line >= 1 ? line : undefined
+  return typeof line === 'number' && Number.isSafeInteger(line) && line >= 1 && line <= 0xffffffff ? line : undefined
 }
 
 type EditFields = { oldText?: unknown; newText?: unknown }
@@ -110,7 +124,13 @@ export function toToolCallLocations(
   const resolvedPath = resolveValidToolPath(getToolPath(args), cwd)
   if (!resolvedPath) return undefined
 
-  const validLine = validLocationLine(line)
+  const rawLine =
+    line !== undefined
+      ? line
+      : toolName.toLowerCase() === 'read'
+        ? (args as { offset?: unknown } | null | undefined)?.offset
+        : undefined
+  const validLine = validLocationLine(rawLine)
   let entry: ReturnType<typeof lstatSync>
   try {
     entry = lstatSync(resolvedPath)

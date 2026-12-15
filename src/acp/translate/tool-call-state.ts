@@ -19,6 +19,7 @@ export type ToolCallDeltaPatch = {
   kind?: ToolKind
   title?: string
   locations?: ToolCallLocation[]
+  refreshLocations?: boolean
   clearLocations?: boolean
   rawInput?: unknown
   rawOutput?: unknown
@@ -109,7 +110,7 @@ export class ToolCallStateTracker {
 
     if (patch.locations?.length) {
       const key = JSON.stringify(patch.locations)
-      if (key !== state.locationsKey) {
+      if (key !== state.locationsKey || patch.refreshLocations) {
         update.locations = patch.locations
         state.locationsKey = key
         state.hasLocations = true

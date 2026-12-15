@@ -89,3 +89,67 @@ test('ToolCallStateTracker: tracks diff previews and details diff detection', ()
   assert.equal(resultHasDetailsDiff({ details: { diff: '   ' } }), false)
   assert.equal(resultHasDetailsDiff(null), false)
 })
+
+test('ToolCallStateTracker: refreshLocations re-emits unchanged locations while omitting it deduplicates', () => {
+  const tracker = new ToolCallStateTracker()
+  const locations = [{ path: '/repo/new.txt' }]
+  tracker.begin({
+    toolCallId: 'tc-refresh',
+    name: 'write',
+    title: 'write',
+    kind: 'edit',
+    status: 'in_progress',
+    locations
+  })
+
+  // Unchanged locations are suppressed by default.
+  assert.equal(tracker.delta('tc-refresh', { locations: [{ path: '/repo/new.txt' }] }), null)
+
+  // Explicit refreshLocations forces re-emission even when locationsKey matches.
+  assert.deepEqual(
+    tracker.delta('tc-refresh', {
+      locations: [{ path: '/repo/new.txt' }],
+      refreshLocations: true
+    }),
+    {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-refresh',
+      locations: [{ path: '/repo/new.txt' }]
+    }
+  )
+
+  // Subsequent delta without refreshLocations continues deduplicating.
+  assert.equal(tracker.delta('tc-refresh', { locations: [{ path: '/repo/new.txt' }] }), null)
+
+  // refreshLocations with an empty locations array does not emit.
+  assert.equal(tracker.delta('tc-refresh', { locations: [], refreshLocations: true }), null)
+
+  // Explicit clearLocations after a refresh still clears locations to [].
+  assert.deepEqual(tracker.delta('tc-refresh', { clearLocations: true }), {
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'tc-refresh',
+    locations: []
+  })
+
+  // refreshLocations works on terminal transition too, and late post-terminal refreshes are ignored.
+  assert.deepEqual(
+    tracker.delta('tc-refresh', {
+      status: 'completed',
+      locations: [{ path: '/repo/new.txt' }],
+      refreshLocations: true
+    }),
+    {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-refresh',
+      status: 'completed',
+      locations: [{ path: '/repo/new.txt' }]
+    }
+  )
+  assert.equal(
+    tracker.delta('tc-refresh', {
+      locations: [{ path: '/repo/new.txt' }],
+      refreshLocations: true
+    }),
+    null
+  )
+})

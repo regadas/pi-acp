@@ -599,6 +599,13 @@ export class SessionToolTracker {
       }
     }
 
+    // Re-emit locations once a newly created file exists on disk so clients that
+    // could not resolve the pre-creation ENOENT path can follow it.
+    const refreshedLocations =
+      !isError && snapshot?.oldText === null
+        ? toToolCallLocations('read', { path: snapshot.path }, this.cwd)
+        : undefined
+
     if (content) {
       // The structured diff replaces the tool's text summary; binary image
       // blocks are still preserved after it.
@@ -626,6 +633,7 @@ export class SessionToolTracker {
 
     this.emitToolCallDelta(toolCallId, {
       status: isError ? 'failed' : 'completed',
+      ...(refreshedLocations ? { locations: refreshedLocations, refreshLocations: true } : {}),
       ...(content !== undefined ? { content } : {}),
       ...(hasStructuredDiff ? {} : { rawOutput: result })
     })

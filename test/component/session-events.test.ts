@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type { SessionUpdate } from '@agentclientprotocol/sdk/unstable'
 import { PiAcpSession } from '../../src/acp/session.js'
 import { decodePiRecord } from '../../src/pi-rpc/protocol.js'
@@ -1804,5 +1805,416 @@ test('PiAcpSession: autonomous extension errors are deferred context, not attrib
   )
   assert.equal(diagnostics.length, 1)
   assert.match(JSON.stringify(diagnostics), /Deferred pi extension error/)
+  session.dispose()
+})
+
+test('PiAcpSession: write re-emits locations on tool_execution_end only when creating a previously missing file', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pi-acp-write-refresh-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+
+  // 1. Streamed + executed write creating a new text file: re-emits locations on completion alongside diff.
+  {
+    const conn = new FakeAgentSideConnection()
+    const proc = new FakePiRpcProcess()
+    const filePath = join(cwd, 'created.txt')
+    const args = { path: 'created.txt', content: 'hello\n' }
+    const session = new PiAcpSession({
+      sessionId: 's1',
+      cwd,
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(conn)
+    })
+
+    proc.emit({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'toolcall_start', toolCall: { id: 'w1', name: 'write' } }
+    })
+    proc.emit({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'toolcall_end', toolCall: { id: 'w1', name: 'write', arguments: args } }
+    })
+    proc.emit({ type: 'tool_execution_start', toolCallId: 'w1', toolName: 'write', args })
+    await new Promise(r => setTimeout(r, 0))
+
+    const preCreateLocationUpdate = conn.updates.find(
+      u => u.update.sessionUpdate === 'tool_call_update' && u.update.locations !== undefined
+    )?.update
+    assert.equal(preCreateLocationUpdate?.sessionUpdate, 'tool_call_update')
+    assert.deepEqual(preCreateLocationUpdate.locations, [{ path: filePath }])
+
+    writeFileSync(filePath, 'hello\n', 'utf8')
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'w1',
+      toolName: 'write',
+      result: { content: [{ type: 'text', text: 'wrote created.txt' }] },
+      isError: false
+    })
+    await new Promise(r => setTimeout(r, 0))
+
+    const updates = conn.updates.map(u => u.update)
+    const endUpdate = updates.at(-1)
+    assert.equal(endUpdate?.sessionUpdate, 'tool_call_update')
+    assert.equal(endUpdate.status, 'completed')
+    assert.deepEqual(endUpdate.locations, [{ path: filePath }])
+    assert.deepEqual(endUpdate.content, [{ type: 'diff', path: filePath, oldText: null, newText: 'hello\n' }])
+    session.dispose()
+  }
+
+  // 2. New binary file (fileSnapshot returns undefined so no diff): still re-emits locations on completion.
+  {
+    const conn = new FakeAgentSideConnection()
+    const proc = new FakePiRpcProcess()
+    const binPath = join(cwd, 'created.bin')
+    const args = { path: 'created.bin', content: '' }
+    const session = new PiAcpSession({
+      sessionId: 's1',
+      cwd,
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(conn)
+    })
+
+    proc.emit({ type: 'tool_execution_start', toolCallId: 'w2', toolName: 'write', args })
+    await new Promise(r => setTimeout(r, 0))
+
+    const startUpdate = conn.updates.at(-1)?.update
+    assert.equal(startUpdate?.sessionUpdate, 'tool_call')
+    assert.deepEqual(startUpdate.locations, [{ path: binPath }])
+
+    writeFileSync(binPath, Buffer.from([0x00, 0x01, 0x02, 0xff]))
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'w2',
+      toolName: 'write',
+      result: { content: [{ type: 'text', text: 'wrote created.bin' }] },
+      isError: false
+    })
+    await new Promise(r => setTimeout(r, 0))
+
+    const endUpdate = conn.updates.at(-1)?.update
+    assert.equal(endUpdate?.sessionUpdate, 'tool_call_update')
+    assert.equal(endUpdate.status, 'completed')
+    assert.deepEqual(endUpdate.locations, [{ path: binPath }])
+    session.dispose()
+  }
+
+  // 3. Error on write (isError: true): does NOT re-emit locations even if file exists on disk.
+  {
+    const conn = new FakeAgentSideConnection()
+    const proc = new FakePiRpcProcess()
+    const errPath = join(cwd, 'errored.txt')
+    const args = { path: 'errored.txt', content: 'partial' }
+    const session = new PiAcpSession({
+      sessionId: 's1',
+      cwd,
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(conn)
+    })
+
+    proc.emit({ type: 'tool_execution_start', toolCallId: 'w3', toolName: 'write', args })
+    writeFileSync(errPath, 'partial', 'utf8')
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'w3',
+      toolName: 'write',
+      result: { content: [{ type: 'text', text: 'write failed' }] },
+      isError: true
+    })
+    await new Promise(r => setTimeout(r, 0))
+
+    const endUpdate = conn.updates.at(-1)?.update
+    assert.equal(endUpdate?.sessionUpdate, 'tool_call_update')
+    assert.equal(endUpdate.status, 'failed')
+    assert.equal(endUpdate.locations, undefined)
+    session.dispose()
+  }
+
+  // 4. Overwriting an already-existing file: does NOT re-emit unchanged locations.
+  {
+    const conn = new FakeAgentSideConnection()
+    const proc = new FakePiRpcProcess()
+    const existingPath = join(cwd, 'existing.txt')
+    writeFileSync(existingPath, 'before\n', 'utf8')
+    const args = { path: 'existing.txt', content: 'after\n' }
+    const session = new PiAcpSession({
+      sessionId: 's1',
+      cwd,
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(conn)
+    })
+
+    proc.emit({ type: 'tool_execution_start', toolCallId: 'w4', toolName: 'write', args })
+    writeFileSync(existingPath, 'after\n', 'utf8')
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'w4',
+      toolName: 'write',
+      result: { content: [{ type: 'text', text: 'overwrote existing.txt' }] },
+      isError: false
+    })
+    await new Promise(r => setTimeout(r, 0))
+
+    const endUpdate = conn.updates.at(-1)?.update
+    assert.equal(endUpdate?.sessionUpdate, 'tool_call_update')
+    assert.equal(endUpdate.status, 'completed')
+    assert.equal(endUpdate.locations, undefined)
+    session.dispose()
+  }
+
+  // 5. Missing file still absent after write completes: does NOT re-emit locations.
+  {
+    const conn = new FakeAgentSideConnection()
+    const proc = new FakePiRpcProcess()
+    const args = { path: 'never-created.txt', content: 'nope' }
+    const session = new PiAcpSession({
+      sessionId: 's1',
+      cwd,
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(conn)
+    })
+
+    proc.emit({ type: 'tool_execution_start', toolCallId: 'w5', toolName: 'write', args })
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'w5',
+      toolName: 'write',
+      result: { content: [{ type: 'text', text: 'noop' }] },
+      isError: false
+    })
+    await new Promise(r => setTimeout(r, 0))
+
+    const endUpdate = conn.updates.at(-1)?.update
+    assert.equal(endUpdate?.sessionUpdate, 'tool_call_update')
+    assert.equal(endUpdate.status, 'completed')
+    assert.equal(endUpdate.locations, undefined)
+    session.dispose()
+  }
+
+  // 6. Unavailable pre-snapshot (pre-existing binary file): does NOT re-emit locations on completion.
+  {
+    const conn = new FakeAgentSideConnection()
+    const proc = new FakePiRpcProcess()
+    const existingBinPath = join(cwd, 'existing.bin')
+    writeFileSync(existingBinPath, Buffer.from([0x00, 0x01, 0x02]))
+    const args = { path: 'existing.bin', content: 'text' }
+    const session = new PiAcpSession({
+      sessionId: 's1',
+      cwd,
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(conn)
+    })
+
+    proc.emit({ type: 'tool_execution_start', toolCallId: 'w6', toolName: 'write', args })
+    writeFileSync(existingBinPath, 'text', 'utf8')
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'w6',
+      toolName: 'write',
+      result: { content: [{ type: 'text', text: 'overwrote existing.bin' }] },
+      isError: false
+    })
+    await new Promise(r => setTimeout(r, 0))
+
+    const startUpdate = conn.updates[0]?.update
+    assert.equal(startUpdate?.sessionUpdate, 'tool_call')
+    assert.deepEqual(startUpdate.locations, [{ path: existingBinPath }])
+
+    const endUpdate = conn.updates.at(-1)?.update
+    assert.equal(endUpdate?.sessionUpdate, 'tool_call_update')
+    assert.equal(endUpdate.status, 'completed')
+    assert.equal(endUpdate.locations, undefined)
+    session.dispose()
+  }
+
+  // 7. Missing path becomes a directory at completion: does NOT re-emit locations.
+  {
+    const conn = new FakeAgentSideConnection()
+    const proc = new FakePiRpcProcess()
+    const dirPath = join(cwd, 'became-dir')
+    const args = { path: 'became-dir', content: 'nope' }
+    const session = new PiAcpSession({
+      sessionId: 's1',
+      cwd,
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(conn)
+    })
+
+    proc.emit({ type: 'tool_execution_start', toolCallId: 'w7', toolName: 'write', args })
+    mkdirSync(dirPath)
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'w7',
+      toolName: 'write',
+      result: { content: [{ type: 'text', text: 'done' }] },
+      isError: false
+    })
+    await new Promise(r => setTimeout(r, 0))
+
+    const endUpdate = conn.updates.at(-1)?.update
+    assert.equal(endUpdate?.sessionUpdate, 'tool_call_update')
+    assert.equal(endUpdate.status, 'completed')
+    assert.equal(endUpdate.locations, undefined)
+    session.dispose()
+  }
+})
+
+test('PiAcpSession: read emits offset as 1-based location line on streamed, executed, and synthesized tool calls', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pi-acp-read-offset-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const filePath = join(cwd, 'guide.md')
+  writeFileSync(filePath, 'l1\nl2\nl3\nl4\n', 'utf8')
+
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  const session = new PiAcpSession({
+    sessionId: 's1',
+    cwd,
+    proc: proc as unknown as PiRpcProcess,
+    conn: asAgentConn(conn)
+  })
+
+  // Streamed read call
+  proc.emit({
+    type: 'message_update',
+    assistantMessageEvent: { type: 'toolcall_start', toolCall: { id: 'r-stream', name: 'read' } }
+  })
+  proc.emit({
+    type: 'message_update',
+    assistantMessageEvent: {
+      type: 'toolcall_end',
+      toolCall: { id: 'r-stream', name: 'read', arguments: { path: 'guide.md', offset: 3, limit: 2 } }
+    }
+  })
+
+  // Direct execution-start read call
+  proc.emit({
+    type: 'tool_execution_start',
+    toolCallId: 'r-exec',
+    toolName: 'read',
+    args: { path: 'guide.md', offset: 4 }
+  })
+
+  // Synthesized starts via orphan tool_execution_update and tool_execution_end
+  proc.emit({
+    type: 'tool_execution_update',
+    toolCallId: 'r-orphan-update',
+    toolName: 'read',
+    args: { path: 'guide.md', offset: 2 },
+    partialResult: { content: [{ type: 'text', text: 'l2\n' }] }
+  })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'r-orphan-end',
+    toolName: 'read',
+    args: { path: 'guide.md', offset: 3 },
+    result: { content: [{ type: 'text', text: 'l3\n' }] },
+    isError: false
+  })
+  await new Promise(r => setTimeout(r, 0))
+
+  const streamedEnd = conn.updates.find(
+    u => u.update.sessionUpdate === 'tool_call_update' && u.update.toolCallId === 'r-stream'
+  )?.update
+  assert.equal(streamedEnd?.sessionUpdate, 'tool_call_update')
+  assert.deepEqual(streamedEnd.locations, [{ path: filePath, line: 3 }])
+
+  const execStart = conn.updates.find(
+    u => u.update.sessionUpdate === 'tool_call' && u.update.toolCallId === 'r-exec'
+  )?.update
+  assert.equal(execStart?.sessionUpdate, 'tool_call')
+  assert.deepEqual(execStart.locations, [{ path: filePath, line: 4 }])
+
+  const orphanUpdateStart = conn.updates.find(
+    u => u.update.sessionUpdate === 'tool_call' && u.update.toolCallId === 'r-orphan-update'
+  )?.update
+  assert.equal(orphanUpdateStart?.sessionUpdate, 'tool_call')
+  assert.deepEqual(orphanUpdateStart.locations, [{ path: filePath, line: 2 }])
+
+  const orphanEndStart = conn.updates.find(
+    u => u.update.sessionUpdate === 'tool_call' && u.update.toolCallId === 'r-orphan-end'
+  )?.update
+  assert.equal(orphanEndStart?.sessionUpdate, 'tool_call')
+  assert.deepEqual(orphanEndStart.locations, [{ path: filePath, line: 3 }])
+  session.dispose()
+})
+
+test('PiAcpSession: resolves ~/ and file:// paths for read locations and edit snapshots/diffs', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'pi-acp-home-loc-'))
+  const cwd = mkdtempSync(join(tmpdir(), 'pi-acp-cwd-loc-'))
+  const savedHome = process.env.HOME
+  const savedUserProfile = process.env.USERPROFILE
+  process.env.HOME = home
+  process.env.USERPROFILE = home
+  t.after(() => {
+    if (savedHome === undefined) delete process.env.HOME
+    else process.env.HOME = savedHome
+    if (savedUserProfile === undefined) delete process.env.USERPROFILE
+    else process.env.USERPROFILE = savedUserProfile
+    rmSync(home, { recursive: true, force: true })
+    rmSync(cwd, { recursive: true, force: true })
+  })
+
+  const homeFile = join(home, 'notes.txt')
+  writeFileSync(homeFile, 'alpha\nbeta\ngamma\n', 'utf8')
+  const urlFile = join(cwd, 'target file.txt')
+  writeFileSync(urlFile, 'line1\nold-value\nline3\n', 'utf8')
+  const fileUrl = pathToFileURL(urlFile).href
+
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  const session = new PiAcpSession({
+    sessionId: 's1',
+    cwd,
+    proc: proc as unknown as PiRpcProcess,
+    conn: asAgentConn(conn)
+  })
+
+  proc.emit({
+    type: 'tool_execution_start',
+    toolCallId: 'r-tilde',
+    toolName: 'read',
+    args: { path: '~/notes.txt', offset: 2 }
+  })
+
+  proc.emit({
+    type: 'tool_execution_start',
+    toolCallId: 'e-url',
+    toolName: 'edit',
+    args: { path: fileUrl, oldText: 'old-value', newText: 'new-value' }
+  })
+  writeFileSync(urlFile, 'line1\nnew-value\nline3\n', 'utf8')
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'e-url',
+    toolName: 'edit',
+    result: { content: [{ type: 'text', text: 'edited' }] },
+    isError: false
+  })
+  await new Promise(r => setTimeout(r, 0))
+
+  const readUpdate = conn.updates.find(
+    u => u.update.sessionUpdate === 'tool_call' && u.update.toolCallId === 'r-tilde'
+  )?.update
+  assert.equal(readUpdate?.sessionUpdate, 'tool_call')
+  assert.deepEqual(readUpdate.locations, [{ path: homeFile, line: 2 }])
+
+  const editStart = conn.updates.find(
+    u => u.update.sessionUpdate === 'tool_call' && u.update.toolCallId === 'e-url'
+  )?.update
+  assert.equal(editStart?.sessionUpdate, 'tool_call')
+  assert.deepEqual(editStart.locations, [{ path: urlFile, line: 2 }])
+
+  const editEnd = conn.updates.find(
+    u => u.update.sessionUpdate === 'tool_call_update' && u.update.toolCallId === 'e-url'
+  )?.update
+  assert.equal(editEnd?.sessionUpdate, 'tool_call_update')
+  assert.deepEqual(editEnd.content, [
+    {
+      type: 'diff',
+      path: urlFile,
+      oldText: 'line1\nold-value\nline3\n',
+      newText: 'line1\nnew-value\nline3\n'
+    }
+  ])
   session.dispose()
 })

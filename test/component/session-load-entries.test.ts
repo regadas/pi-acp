@@ -491,6 +491,53 @@ test('PiAcpAgent: history tool locations match live read/write navigation with g
   }
 })
 
+test('PiAcpAgent: history read tool locations match live offset line numbers', async () => {
+  const targetPath = join(TEST_CWD, 'navigation-offset.txt')
+  writeFileSync(targetPath, 'one\ntwo\nthree\nfour\n')
+  for (const [offset, expected] of [
+    [3, [{ path: targetPath, line: 3 }]],
+    [0, [{ path: targetPath }]]
+  ] as const) {
+    const args = { path: 'navigation-offset.txt', offset, limit: 2 }
+    const result = { content: [{ type: 'text', text: 'three\nfour\n' }] }
+    const live = new FakeAgentSideConnection()
+    const proc = new FakePiRpcProcess()
+    const session = new PiAcpSession({
+      sessionId: 's1',
+      cwd: TEST_CWD,
+      proc: proc as unknown as PiRpcProcess,
+      conn: asAgentConn(live)
+    })
+    const prompt = session.prompt('read with offset')
+    proc.emit({ type: 'agent_start' })
+    proc.emit({ type: 'tool_execution_start', toolCallId: 'read-offset', toolName: 'read', args })
+    proc.emit({ type: 'tool_execution_end', toolCallId: 'read-offset', toolName: 'read', result, isError: false })
+    proc.emit({ type: 'agent_settled' })
+    await prompt
+    const loaded = await loadWith(
+      chainToEntries([
+        {
+          type: 'message',
+          message: {
+            role: 'assistant',
+            content: [{ type: 'toolCall', id: 'read-offset', name: 'read', arguments: args }]
+          }
+        },
+        {
+          type: 'message',
+          message: { role: 'toolResult', toolCallId: 'read-offset', toolName: 'read', ...result, isError: false }
+        }
+      ])
+    )
+    const liveCall = live.updates.find(({ update }) => update.sessionUpdate === 'tool_call')?.update
+    const replayCall = loaded.updates.find(({ update }) => update.sessionUpdate === 'tool_call')?.update
+    assert.ok(liveCall?.sessionUpdate === 'tool_call' && replayCall?.sessionUpdate === 'tool_call')
+    assert.deepEqual(liveCall.locations, expected)
+    assert.deepEqual(replayCall.locations, expected)
+    session.dispose()
+  }
+})
+
 test('replaySessionHistory closes unanswered bash call with terminal exit before replaying acp_plan reusing its toolCallId', async () => {
   const planEntry = { content: 'Follow up', status: 'in_progress' as const, priority: 'high' as const }
   const snapshot = chainToEntries([

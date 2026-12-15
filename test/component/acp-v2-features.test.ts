@@ -369,6 +369,63 @@ test('v2 edit tool updates translate the structured diff with a git patch', asyn
   }
 })
 
+test('v2 write tool completion refreshes locations for newly created files alongside git_patch diff', async t => {
+  const { cwd, sessionFile } = withTempStore(t)
+  const proc = withStubbedSpawn(t, fakeState('v2-write-refresh', sessionFile))
+  const workspace = createTempDir(t, 'pi-acp-v2-write-')
+  const createdFile = join(workspace, 'created.txt')
+  const { conn, received } = connectV2()
+  try {
+    await initializeV2(conn)
+    await conn.agent.request(v2.methods.agent.session.new, { cwd })
+
+    proc.emit({
+      type: 'tool_execution_start',
+      toolCallId: 't-write',
+      toolName: 'write',
+      args: { path: createdFile, content: 'fresh\n' }
+    })
+    await waitFor(
+      () =>
+        received('tool_call_update').some(update => (update.update as { status?: string }).status === 'in_progress'),
+      'in_progress write tool call'
+    )
+    const started = received('tool_call_update').find(
+      update => (update.update as { status?: string }).status === 'in_progress'
+    )
+    assert.deepEqual((started!.update as { locations?: unknown }).locations, [{ path: createdFile }])
+
+    writeFileSync(createdFile, 'fresh\n')
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 't-write',
+      toolName: 'write',
+      result: 'wrote',
+      isError: false
+    })
+
+    await waitFor(
+      () => received('tool_call_update').some(update => (update.update as { status?: string }).status === 'completed'),
+      'completed write tool call'
+    )
+    const completed = received('tool_call_update').find(
+      update => (update.update as { status?: string }).status === 'completed'
+    )
+    assert.deepEqual((completed!.update as { locations?: unknown }).locations, [{ path: createdFile }])
+    const content = (completed!.update as { content?: unknown[] }).content
+    assert.ok(content?.length, 'diff content preserved')
+    const diff = content![0] as {
+      type: string
+      changes: Array<{ operation: string; path: string; fileType?: string }>
+    }
+    assert.equal(diff.type, 'diff')
+    assert.deepEqual(diff.changes, [{ operation: 'add', path: createdFile, fileType: 'text' }])
+    assert.ok(v2.ToolCallContent.isDiff(diff as v2.ToolCallContent))
+  } finally {
+    conn.close()
+  }
+})
+
 test('v2 session/set_title and strictly read-only session/status', async t => {
   const { agentDir, cwd } = withTempStore(t)
   const sessionsDir = join(agentDir, 'sessions')
